@@ -1,0 +1,94 @@
+---
+# --- swap: Fedora's is zram from zram-generator, not fstab ---------------------------------------
+- name: No zram swap (an empty zram-generator.conf overrides the Fedora default)
+  ansible.builtin.copy:
+    dest: /etc/systemd/zram-generator.conf
+    mode: "0644"
+    content: "# KISS Kubernetes: no zram devices (kubelet fails on swap)\n"
+  register: kd_zram
+
+- name: Reload systemd generators
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: kd_zram is changed  # noqa: no-handler
+
+- name: Active swap
+  ansible.builtin.command: swapon --noheadings --show=NAME
+  register: kd_swap
+  changed_when: false
+
+- name: Swap off now
+  ansible.builtin.command: swapoff -a
+  when: kd_swap.stdout | length > 0
+  changed_when: true
+
+- name: Comment out swap lines in fstab
+  ansible.builtin.replace:
+    path: /etc/fstab
+    regexp: '^([^#\s]\S*\s+\S+\s+swap\s.*)$'
+    replace: '# \1'
+
+# --- kernel ----------------------------------------------------------------------------------------
+- name: Kernel modules at boot
+  ansible.builtin.copy:
+    dest: /etc/modules-load.d/kiss-k8s.conf
+    mode: "0644"
+    content: |
+      overlay
+      br_netfilter
+
+- name: Kernel modules now
+  community.general.modprobe:
+    name: "{{ item }}"
+    state: present
+  loop: [overlay, br_netfilter]
+
+- name: Sysctl for pod networking
+  ansible.posix.sysctl:
+    name: "{{ item }}"
+    value: "1"
+    sysctl_file: /etc/sysctl.d/90-kiss-k8s.conf
+    reload: true
+  loop:
+    - net.bridge.bridge-nf-call-iptables
+    - net.bridge.bridge-nf-call-ip6tables
+    - net.ipv4.ip_forward
+
+# --- no default route (true airgap) ----------------------------------------------------------------
+# Host-network pods (flannel, kube-proxy) reach the API through the Service IP. Without a default
+# route the kernel has no route for the Service CIDR and those connections fail before kube-proxy's
+# DNAT ever sees them. Route the Service CIDR out the node interface instead.
+- name: Default route present?
+  ansible.builtin.command: ip -4 route show default
+  register: kd_defroute
+  changed_when: false
+
+- name: Service CIDR route (no default route)
+  when: kd_defroute.stdout | length == 0
+  block:
+    - name: NetworkManager connection on {{ kd_iface }}
+      ansible.builtin.command: nmcli -g GENERAL.CONNECTION device show {{ kd_iface }}
+      register: kd_nmcon
+      changed_when: false
+
+    - name: Routes already in that connection
+      ansible.builtin.command:
+        argv: [nmcli, -g, ipv4.routes, connection, show, "{{ kd_nmcon.stdout }}"]
+      register: kd_nmroutes
+      changed_when: false
+
+    - name: Persist the route in the connection
+      ansible.builtin.command:
+        argv: [nmcli, connection, modify, "{{ kd_nmcon.stdout }}", +ipv4.routes, "{{ k8s_service_cidr }}"]
+      when: k8s_service_cidr not in kd_nmroutes.stdout
+      changed_when: true
+
+    - name: Live routes
+      ansible.builtin.command: ip -4 route show {{ k8s_service_cidr }}
+      register: kd_live_route
+      changed_when: false
+
+    - name: Route now
+      ansible.builtin.command: ip -4 route replace {{ k8s_service_cidr }} dev {{ kd_iface }}
+      when: kd_live_route.stdout | length == 0
+      changed_when: true

@@ -1,0 +1,39 @@
+# {{ ansible_managed }} (KISS Kubernetes) - read once by `kubeadm init`
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: InitConfiguration
+localAPIEndpoint:
+  advertiseAddress: {{ k8s_advertise_address }}
+  bindPort: {{ k8s_api_port }}
+{% if kd_ha %}
+certificateKey: {{ kd_cert_key }}
+{% endif %}
+patches:
+  directory: /etc/kiss-k8s/patches
+nodeRegistration:
+  name: {{ k8s_node_name }}
+  criSocket: unix:///run/containerd/containerd.sock
+  # Airgap: every image is already in containerd; fail fast instead of trying a registry.
+  imagePullPolicy: Never
+{% if kd_cp_schedulable %}
+  taints: []
+{% endif %}
+  kubeletExtraArgs:
+    - name: node-ip
+      value: "{{ k8s_advertise_address }}"
+---
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: ClusterConfiguration
+clusterName: {{ k8s_cluster_name }}
+kubernetesVersion: v{{ kd_bundle.versions.kubernetes }}
+controlPlaneEndpoint: "{{ kd_endpoint }}:{{ k8s_api_port }}"
+apiServer:
+  certSANs: {{ ([kd_endpoint] + k8s_api_cert_sans) | unique | to_json }}
+networking:
+  podSubnet: {{ k8s_pod_cidr }}
+  serviceSubnet: {{ k8s_service_cidr }}
+  dnsDomain: {{ k8s_dns_domain }}
+---
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+cgroupDriver: systemd
+failSwapOn: true

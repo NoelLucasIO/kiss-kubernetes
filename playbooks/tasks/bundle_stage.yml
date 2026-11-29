@@ -1,0 +1,77 @@
+---
+# Gets the bundle onto the node (push or prestaged), extracts it, checks every file against
+# SHA256SUMS and loads bundle-manifest.json as kd_bundle.
+- name: Bundle already extracted?
+  ansible.builtin.stat:
+    path: "{{ k8s_bundle_dir }}/bundle-manifest.json"
+  register: kd_manifest_stat
+
+- name: Stage and extract the bundle
+  when: not kd_manifest_stat.stat.exists
+  block:
+    # fetch without become: bundle.yml builds as the SSH user, so the file is readable as-is.
+    - name: Fetch the archive from the builder
+      ansible.builtin.fetch:
+        src: "{{ k8s_bundle_fetch_path }}"
+        dest: "{{ k8s_bundle_archive }}"
+        flat: true
+      delegate_to: "{{ k8s_bundle_fetch_from or 'localhost' }}"  # delegate_to is templated before when
+      become: false
+      run_once: true
+      when: k8s_bundle_mode == 'push' and k8s_bundle_fetch_from | length > 0
+
+    - name: Push the archive to the node
+      ansible.builtin.copy:
+        src: "{{ k8s_bundle_archive }}"
+        dest: "{{ k8s_bundle_remote_archive }}"
+        mode: "0600"
+      when: k8s_bundle_mode == 'push'
+
+    - name: Archive is on the node
+      ansible.builtin.stat:
+        path: "{{ k8s_bundle_remote_archive }}"
+        get_checksum: false
+      register: kd_archive
+      failed_when: not kd_archive.stat.exists
+
+    - name: Bundle root
+      ansible.builtin.file:
+        path: "{{ k8s_bundle_root }}"
+        state: directory
+        mode: "0755"
+
+    - name: Extract the bundle
+      ansible.builtin.unarchive:
+        src: "{{ k8s_bundle_remote_archive }}"
+        dest: "{{ k8s_bundle_root }}"
+        remote_src: true
+
+- name: Every bundle file matches SHA256SUMS
+  ansible.builtin.command: sha256sum --check --quiet --strict SHA256SUMS
+  args:
+    chdir: "{{ k8s_bundle_dir }}"
+  changed_when: false
+
+- name: Drop the archive once extracted and verified
+  ansible.builtin.file:
+    path: "{{ k8s_bundle_remote_archive }}"
+    state: absent
+  when: not k8s_bundle_keep_archive | bool
+
+- name: Read bundle-manifest.json
+  ansible.builtin.slurp:
+    src: "{{ k8s_bundle_dir }}/bundle-manifest.json"
+  register: kd_manifest_raw
+
+- name: Bundle facts
+  ansible.builtin.set_fact:
+    kd_bundle: "{{ kd_manifest_raw.content | b64decode | from_json }}"
+
+- name: Bundle matches this node
+  ansible.builtin.assert:
+    that:
+      - kd_bundle.versions.kubernetes == k8s_version
+      - kd_bundle.fedora_release | string == k8s_fedora_release | string
+    fail_msg: >-
+      Bundle is Kubernetes {{ kd_bundle.versions.kubernetes }} for Fedora {{ kd_bundle.fedora_release }};
+      this run expects {{ k8s_version }} / {{ k8s_fedora_release }}.

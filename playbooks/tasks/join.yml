@@ -1,0 +1,32 @@
+---
+# A control plane or worker that isn't in the cluster yet. Join material comes from the first
+# control plane (init.yml) and is deleted from disk afterwards.
+- name: Kubeadm join config
+  ansible.builtin.template:
+    src: "templates/kubeadm-join.yaml.j2"
+    dest: /etc/kiss-k8s/kubeadm-join.yaml
+    mode: "0600"
+  vars:
+    kd_join: "{{ hostvars[kd_first_cp].kd_join }}"
+  no_log: true
+
+- name: Run kubeadm join
+  ansible.builtin.command: kubeadm join --config /etc/kiss-k8s/kubeadm-join.yaml
+  changed_when: true
+
+- name: Remove the join config (token, certificate key)
+  ansible.builtin.file:
+    path: /etc/kiss-k8s/kubeadm-join.yaml
+    state: absent
+
+- name: Control plane kubeconfigs
+  when: kd_is_control
+  block:
+    - name: /root/.kube
+      ansible.builtin.file:
+        path: /root/.kube
+        state: directory
+        mode: "0700"
+
+    - name: Kubeconfigs
+      ansible.builtin.include_tasks: kubeconfig.yml

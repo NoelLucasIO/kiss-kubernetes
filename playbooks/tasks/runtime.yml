@@ -1,0 +1,89 @@
+---
+# containerd, runc, CNI plugins, crictl, kubeadm/kubelet/kubectl from the bundle (upstream builds,
+# pinned versions). Services are started later, after SELinux labels are in place.
+- name: Install containerd into /usr/local
+  ansible.builtin.unarchive:
+    src: "{{ k8s_bundle_dir }}/{{ kd_bundle.files.containerd }}"
+    dest: /usr/local
+    remote_src: true
+  notify: Restart containerd
+
+- name: Install runc
+  ansible.builtin.copy:
+    src: "{{ k8s_bundle_dir }}/{{ kd_bundle.files.runc }}"
+    dest: /usr/local/sbin/runc
+    remote_src: true
+    mode: "0755"
+  notify: Restart containerd
+
+- name: CNI and kubelet directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop: [/opt/cni/bin, /etc/cni/net.d, /etc/containerd, /etc/kiss-k8s, /etc/systemd/system/kubelet.service.d]
+
+- name: CNI plugins (flannel's installer adds its own binary next to these)
+  ansible.builtin.unarchive:
+    src: "{{ k8s_bundle_dir }}/{{ kd_bundle.files.cni_plugins }}"
+    dest: /opt/cni/bin
+    remote_src: true
+
+- name: Install crictl
+  ansible.builtin.unarchive:
+    src: "{{ k8s_bundle_dir }}/{{ kd_bundle.files.crictl }}"
+    dest: /usr/local/bin
+    remote_src: true
+
+- name: Install kubeadm, kubelet, kubectl
+  ansible.builtin.copy:
+    src: "{{ k8s_bundle_dir }}/bin/{{ item }}"
+    dest: /usr/local/bin/{{ item }}
+    remote_src: true
+    mode: "0755"
+  loop: [kubeadm, kubelet, kubectl]
+  notify: Restart kubelet
+
+- name: Containerd config and unit
+  ansible.builtin.template:
+    src: "templates/{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: "0644"
+  loop:
+    - {src: containerd-config.toml.j2, dest: /etc/containerd/config.toml}
+    - {src: containerd.service.j2, dest: /etc/systemd/system/containerd.service}
+  loop_control:
+    label: "{{ item.dest }}"
+  register: kd_cfg_containerd
+  notify: Restart containerd
+
+- name: Kubelet unit and kubeadm drop-in
+  ansible.builtin.template:
+    src: "templates/{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: "0644"
+  loop:
+    - {src: kubelet.service.j2, dest: /etc/systemd/system/kubelet.service}
+    - {src: 10-kubeadm.conf.j2, dest: /etc/systemd/system/kubelet.service.d/10-kubeadm.conf}
+  loop_control:
+    label: "{{ item.dest }}"
+  register: kd_cfg_kubelet
+  notify: Restart kubelet
+
+- name: Crictl config
+  ansible.builtin.template:
+    src: "templates/crictl.yaml.j2"
+    dest: /etc/crictl.yaml
+    mode: "0644"
+
+- name: /etc/sysconfig/kubelet for local KUBELET_EXTRA_ARGS (never overwritten)
+  ansible.builtin.copy:
+    dest: /etc/sysconfig/kubelet
+    mode: "0644"
+    force: false
+    content: "KUBELET_EXTRA_ARGS=\n"
+
+- name: Reload systemd units
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: kd_cfg_containerd is changed or kd_cfg_kubelet is changed

@@ -1,0 +1,34 @@
+---
+name: ci
+on:
+  push:
+  pull_request:
+
+jobs:
+  gitleaks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install gitleaks
+        run: curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${V}/gitleaks_${V}_linux_x64.tar.gz" | tar -xz gitleaks
+        env:
+          V: "8.30.1"
+      - name: Scan full history
+        run: ./gitleaks git . --redact --no-banner --verbose
+
+  ansible-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ansible-core ansible-lint
+      - run: ansible-galaxy collection install -r collections/requirements.yml
+      - run: ansible-lint
+      - name: Syntax check every playbook
+        run: |
+          cp inventory.example.yml inventory.yml
+          for p in playbooks/*.yml; do ansible-playbook --syntax-check "$p"; done

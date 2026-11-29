@@ -1,0 +1,21 @@
+# {{ ansible_managed }} (KISS Kubernetes)
+# containerd {{ kd_bundle.versions.containerd }}, config version 3. Only what differs from defaults.
+version = 3
+
+[plugins.'io.containerd.cri.v1.images']
+  [plugins.'io.containerd.cri.v1.images'.pinned_images]
+    # Must match the pause image in the bundle, or containerd tries to pull one (airgap = fail).
+    sandbox = '{{ kd_bundle.pause_image }}'
+
+[plugins.'io.containerd.cri.v1.runtime']
+  enable_selinux = {{ (k8s_selinux_mode != 'disabled') | string | lower }}
+  [plugins.'io.containerd.cri.v1.runtime'.containerd]
+    default_runtime_name = 'runc'
+    [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc]
+      runtime_type = 'io.containerd.runc.v2'
+      [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc.options]
+        BinaryName = '/usr/local/sbin/runc'
+        SystemdCgroup = true
+  [plugins.'io.containerd.cri.v1.runtime'.cni]
+    bin_dirs = ['/opt/cni/bin']
+    conf_dir = '/etc/cni/net.d'

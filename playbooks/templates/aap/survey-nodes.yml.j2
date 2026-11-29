@@ -1,0 +1,64 @@
+- question_name: Control planes
+  question_description: 1, 3 or 5 (more than 1 needs the API VIP)
+  variable: k8s_control_plane_count
+  type: multiplechoice
+  required: true
+  default: {{ k8s_control_plane_count | string | to_json }}
+  choices: ["1", "3", "5"]
+- question_name: Workers
+  question_description: 0 = control planes also run workloads
+  variable: k8s_worker_count
+  type: integer
+  required: true
+  default: {{ k8s_worker_count | int }}
+  min: 0
+  max: 50
+- question_name: Node addresses
+  question_description: static = consecutive from First node IP; nios = Infoblox host records (needs the NIOS credential)
+  variable: k8s_vm_ipam
+  type: multiplechoice
+  required: true
+  default: {{ k8s_vm_ipam | to_json }}
+  choices: ["static", "nios"]
+- question_name: First node IP
+  question_description: static only. Control planes first, then workers. Blank (with static) = hosts from the inventory groups
+  variable: k8s_vm_ip_start
+  type: text
+  required: false
+  default: {{ k8s_vm_ip_start | to_json }}
+  max: 15
+- question_name: VM name prefix
+  variable: k8s_vm_name_prefix
+  type: text
+  required: true
+  default: {{ k8s_vm_name_prefix | to_json }}
+  min: 1
+  max: 40
+- question_name: API VIP
+  question_description: Free IP for more than one control plane; with nios leave blank to allocate <prefix>-api
+  variable: k8s_api_vip
+  type: text
+  required: false
+  default: {{ k8s_api_vip | to_json }}
+  max: 15
+- question_name: NIOS WAPI URL
+  question_description: nios only, e.g. https://nios.example.lan/wapi/v2.12
+  variable: k8s_nios_wapi
+  type: text
+  required: false
+  default: {{ k8s_nios_wapi | to_json }}
+  max: 255
+- question_name: NIOS network
+  question_description: nios only, CIDR to allocate from
+  variable: k8s_nios_network
+  type: text
+  required: false
+  default: {{ k8s_nios_network | to_json }}
+  max: 18
+- question_name: DNS domain
+  question_description: Node FQDN suffix (required with nios)
+  variable: k8s_vm_domain
+  type: text
+  required: false
+  default: {{ k8s_vm_domain | to_json }}
+  max: 128

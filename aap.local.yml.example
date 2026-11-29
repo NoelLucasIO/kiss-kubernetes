@@ -1,0 +1,10 @@
+---
+# Copy to aap.local.yml (git-ignored) for playbooks/aap-setup.yml.
+aap_url: https://aap.example.lan
+aap_token: ""                       # user menu -> API tokens (write scope)
+# aap_user: admin                   # or Basic auth where the gateway allows it
+# aap_password: ""
+aap_project: kiss-kubernetes
+aap_inventory: homelab
+aap_machine_credential: ""
+aap_builder_host: builder.example.lan

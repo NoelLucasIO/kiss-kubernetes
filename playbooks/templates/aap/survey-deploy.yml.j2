@@ -1,0 +1,42 @@
+- question_name: Kubernetes version
+  question_description: Must match the bundle (kiss-k8s-bundle-v<version>)
+  variable: k8s_version
+  type: text
+  required: true
+  default: {{ k8s_version | to_json }}
+  min: 5
+  max: 16
+- question_name: Bundle delivery
+  question_description: push = AAP copies it to each node; prestaged = already at /var/tmp/<bundle>.tar on each node
+  variable: k8s_bundle_mode
+  type: multiplechoice
+  required: true
+  default: {{ k8s_bundle_mode | to_json }}
+  choices: ["push", "prestaged"]
+- question_name: Fetch the bundle from (push)
+  question_description: Inventory host holding the archive (the builder)
+  variable: k8s_bundle_fetch_from
+  type: text
+  required: false
+  default: {{ (k8s_bundle_fetch_from or aap_builder_host) | to_json }}
+  max: 255
+- question_name: SELinux
+  variable: k8s_selinux_mode
+  type: multiplechoice
+  required: true
+  default: {{ k8s_selinux_mode | to_json }}
+  choices: ["enforcing", "permissive"]
+- question_name: Pod CIDR
+  variable: k8s_pod_cidr
+  type: text
+  required: true
+  default: {{ k8s_pod_cidr | to_json }}
+  min: 9
+  max: 18
+- question_name: Service CIDR
+  variable: k8s_service_cidr
+  type: text
+  required: true
+  default: {{ k8s_service_cidr | to_json }}
+  min: 9
+  max: 18

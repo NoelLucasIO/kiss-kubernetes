@@ -1,0 +1,30 @@
+# {{ ansible_managed }} (KISS Kubernetes) - read once by `kubeadm join`
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: JoinConfiguration
+discovery:
+  bootstrapToken:
+    apiServerEndpoint: "{{ kd_endpoint }}:{{ k8s_api_port }}"
+    token: {{ kd_join.token }}
+    caCertHashes:
+      - "sha256:{{ kd_join.ca_hash }}"
+{% if kd_is_control %}
+controlPlane:
+  localAPIEndpoint:
+    advertiseAddress: {{ k8s_advertise_address }}
+    bindPort: {{ k8s_api_port }}
+  certificateKey: {{ kd_join.cert_key }}
+{% endif %}
+{% if kd_is_control %}
+patches:
+  directory: /etc/kiss-k8s/patches
+{% endif %}
+nodeRegistration:
+  name: {{ k8s_node_name }}
+  criSocket: unix:///run/containerd/containerd.sock
+  imagePullPolicy: Never
+{% if kd_is_control and kd_cp_schedulable %}
+  taints: []
+{% endif %}
+  kubeletExtraArgs:
+    - name: node-ip
+      value: "{{ k8s_advertise_address }}"

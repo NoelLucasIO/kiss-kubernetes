@@ -1,0 +1,12 @@
+---
+# Everything in one run: VMs, cluster, checks. The AAP "KISS K8s cluster" job template runs this.
+#
+#   ansible-playbook playbooks/site.yml -i inventory.yml -e @vars.yml
+- name: VMs
+  ansible.builtin.import_playbook: provision.yml
+
+- name: Cluster
+  ansible.builtin.import_playbook: deploy.yml
+
+- name: Checks
+  ansible.builtin.import_playbook: verify.yml

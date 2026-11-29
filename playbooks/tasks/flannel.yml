@@ -1,0 +1,31 @@
+---
+# Flannel from the bundle's pinned manifest, with the pod network set to k8s_pod_cidr.
+- name: Read the bundled Flannel manifest
+  ansible.builtin.slurp:
+    src: "{{ k8s_bundle_dir }}/{{ kd_bundle.files.flannel_manifest | default('manifests/kube-flannel.yml') }}"
+  register: kd_flannel
+
+# --iface-can-reach: flanneld otherwise picks its interface from the default route, and an
+# airgapped node may have none. The interface that reaches the API endpoint is right either way.
+- name: Flannel manifest for this cluster
+  ansible.builtin.copy:
+    dest: /etc/kiss-k8s/kube-flannel.yml
+    mode: "0644"
+    content: >-
+      {{ kd_flannel.content | b64decode
+         | regex_replace('"Network": "[0-9./]+"', '"Network": "' ~ k8s_pod_cidr ~ '"')
+         | replace('- --kube-subnet-mgr', '- --kube-subnet-mgr' ~ kd_nl ~ '        - --iface-can-reach=' ~ kd_endpoint) }}
+  vars:
+    kd_nl: "\n"
+  register: kd_flannel_file
+
+- name: Manifest carries the interface flag
+  ansible.builtin.command: grep -c -- '--iface-can-reach={{ kd_endpoint }}' /etc/kiss-k8s/kube-flannel.yml
+  changed_when: false
+
+- name: Apply Flannel
+  ansible.builtin.command: kubectl apply -f /etc/kiss-k8s/kube-flannel.yml
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  register: kd_flannel_apply
+  changed_when: kd_flannel_apply.stdout is ansible.builtin.search('created|configured')

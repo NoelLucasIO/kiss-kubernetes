@@ -1,0 +1,23 @@
+---
+# API VIP for an HA control plane: keepalived (Fedora RPM from the bundle, no container image) moves
+# kd_vip to a control plane whose API server answers /healthz. No load balancing: one API
+# server takes the traffic, the others take over on failure. KISS.
+- name: Keepalived config
+  ansible.builtin.template:
+    src: "templates/keepalived.conf.j2"
+    dest: /etc/keepalived/keepalived.conf
+    mode: "0600"
+  notify: Restart keepalived
+
+- name: Keepalived running
+  ansible.builtin.systemd_service:
+    name: keepalived
+    state: started
+    enabled: true
+
+- name: VIP is up somewhere before kubeadm needs it
+  ansible.builtin.wait_for:
+    host: "{{ kd_vip }}"
+    port: 22
+    timeout: 60
+  when: inventory_hostname == kd_first_cp

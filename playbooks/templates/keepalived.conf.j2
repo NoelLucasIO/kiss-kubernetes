@@ -1,0 +1,36 @@
+# {{ ansible_managed }} (KISS Kubernetes) - API VIP {{ kd_vip }}
+global_defs {
+    router_id {{ k8s_node_name }}
+    enable_script_security
+    script_user root
+}
+
+# Healthy = local API server answers /healthz (anonymous-readable). A failing check drops this
+# node's priority below the others, so the VIP moves to one whose API is up.
+vrrp_script chk_apiserver {
+    script "/usr/bin/curl --silent --fail --insecure --max-time 2 --output /dev/null https://127.0.0.1:{{ k8s_api_port }}/healthz"
+    interval 3
+    fall 3
+    rise 2
+    weight -50
+}
+
+vrrp_instance KISS_API {
+    state BACKUP
+    interface {{ kd_iface }}
+    virtual_router_id {{ k8s_vrrp_router_id }}
+    priority {{ 150 - (groups['kiss_k8s_control'].index(inventory_hostname) * 10) }}
+    advert_int 1
+    unicast_src_ip {{ k8s_advertise_address }}
+    unicast_peer {
+{% for h in groups['kiss_k8s_control'] if h != inventory_hostname %}
+        {{ hostvars[h].k8s_advertise_address }}
+{% endfor %}
+    }
+    virtual_ipaddress {
+        {{ kd_vip }}/{{ kd_iface_prefix }} dev {{ kd_iface }}
+    }
+    track_script {
+        chk_apiserver
+    }
+}

@@ -1,0 +1,5 @@
+---
+# AAP installs these on project sync; CI installs them for ansible-lint.
+collections:
+  - name: ansible.posix         # firewalld, sysctl, selinux, seboolean
+  - name: community.general     # modprobe, sefcontext

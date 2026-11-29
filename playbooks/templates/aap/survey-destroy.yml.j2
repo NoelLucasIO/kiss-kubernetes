@@ -1,0 +1,13 @@
+- question_name: Also purge runtime, binaries and bundle
+  variable: k8s_destroy_purge
+  type: multiplechoice
+  required: true
+  default: "false"
+  choices: ["false", "true"]
+- question_name: Type the cluster name to confirm
+  variable: confirm
+  type: text
+  required: true
+  default: ""
+  min: 1
+  max: 64

@@ -1,0 +1,22 @@
+---
+# Copy to vars.yml (git-ignored) and pass with -e @vars.yml. Every variable and its default is in
+# playbooks/roles/k8s/defaults/main.yml.
+
+# How many nodes
+k8s_control_plane_count: 3          # 1, 3 or 5
+k8s_worker_count: 2                 # 0 = control planes run workloads
+k8s_api_vip: 192.0.2.50             # required with more than one control plane
+
+# VMs (blank k8s_vm_ip_start = use the hosts in inventory.yml instead)
+k8s_vm_ip_start: 192.0.2.51         # cp1 .51, cp2 .52, cp3 .53, w1 .54, w2 .55
+k8s_vm_prefix: 24
+k8s_vm_gateway: ""                  # blank = no default route
+k8s_vm_dns: []
+k8s_vm_domain: lab.example
+k8s_vm_iso: /var/lib/libvirt/images/Fedora-Server-dvd-x86_64-45.iso
+k8s_vm_ssh_pubkey: "ssh-ed25519 AAAA... you@example"
+k8s_vm_bridge: br0
+
+# Bundle
+k8s_bundle_mode: push
+k8s_bundle_fetch_from: builder.example.lan

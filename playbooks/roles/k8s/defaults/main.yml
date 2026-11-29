@@ -1,0 +1,121 @@
+---
+# KISS Kubernetes defaults. Every playbook loads this role (defaults only), so survey answers
+# and -e values override anything here. Change versions here, rebuild the bundle, done.
+
+# --- Versions (bundle.yml uses these; deploy.yml trusts bundle-manifest.json instead) ------------
+k8s_version: "1.37.2"
+k8s_containerd_version: "2.3.7"     # 2.3 = LTS branch (supported to Apr 2028); 2.3.0-2.3.3 had a pinned-sandbox bug
+k8s_runc_version: "1.5.1"
+k8s_cni_plugins_version: "1.9.1"
+k8s_crictl_version: "1.37.0"        # keep on the Kubernetes minor
+k8s_flannel_version: "0.28.9"
+k8s_test_image: docker.io/library/busybox:1.37   # verify.yml DNS test (needs a shell + nslookup)
+k8s_extra_images: []                # anything else you want carried across the gap
+k8s_fedora_release: "45"
+k8s_arch: amd64
+
+# Fedora RPMs the nodes need, downloaded with every dependency (--alldeps) so a target that was
+# never updated past GA can still satisfy them from the bundle alone.
+k8s_rpms:
+  - container-selinux
+  - policycoreutils-python-utils    # semanage + python bindings for sefcontext
+  - conntrack-tools
+  - socat
+  - ethtool
+  - iproute-tc
+  - iptables-nft
+  - keepalived                      # API VIP when there is more than one control plane
+  - firewalld
+  - audit                           # ausearch, for the AVC check in verify.yml
+  - tar
+
+# --- Bundle: builder side (group kiss_k8s_builder, internet-connected Fedora 45 x86_64) ----------
+k8s_bundle_name: "kiss-k8s-bundle-v{{ k8s_version }}"
+k8s_bundle_build_dir: "{{ ansible_facts['user_dir'] }}/kiss-k8s"
+k8s_bundle_force: false             # rebuild SHA256SUMS, manifest and archive even if the archive exists
+
+# --- Bundle: target side ---------------------------------------------------------------------------
+# push      = controller copies the archive to every node (optionally fetching it from a host first)
+# prestaged = archive already sits at k8s_bundle_remote_archive on each node (USB, media, scp...)
+k8s_bundle_mode: push
+k8s_bundle_archive: "{{ playbook_dir }}/../{{ k8s_bundle_name }}.tar"  # push: path on the controller
+k8s_bundle_fetch_from: ""           # push: inventory host to fetch the archive from first (AAP: the builder)
+k8s_bundle_fetch_path: "~/kiss-k8s/{{ k8s_bundle_name }}.tar"         # = k8s_bundle_build_dir on that host
+k8s_bundle_remote_archive: "/var/tmp/{{ k8s_bundle_name }}.tar"
+k8s_bundle_keep_archive: false      # delete the archive on the node once extracted and verified
+k8s_bundle_root: /opt/kiss-k8s
+k8s_bundle_dir: "{{ k8s_bundle_root }}/{{ k8s_bundle_name }}"
+
+# --- Cluster shape -------------------------------------------------------------------------------
+# With VMs (k8s_vm_ip_start set) these counts decide how many get built. With your own hosts the
+# inventory groups kiss_k8s_control / kiss_k8s_workers decide, and these are ignored.
+k8s_control_plane_count: 1          # 1, 3 or 5 (etcd quorum)
+k8s_worker_count: 0                 # 0 = control planes also run workloads (no taint)
+k8s_api_vip: ""                     # required when more than one control plane; a free IP on the node subnet
+k8s_api_port: 6443
+k8s_vrrp_router_id: 51              # unique per L2 segment
+k8s_cluster_name: kiss
+k8s_pod_cidr: 10.244.0.0/16
+k8s_service_cidr: 10.96.0.0/12
+k8s_dns_domain: cluster.local
+k8s_api_cert_sans: []               # extra names/IPs for the API certificate
+k8s_advertise_address: >-
+  {{ ansible_facts['default_ipv4']['address']
+     | default(ansible_facts['all_ipv4_addresses'] | first) }}
+k8s_node_name: "{{ ansible_facts['nodename'] | lower }}"
+k8s_admin_user: ""                  # also give this local user a kubeconfig
+k8s_min_cpus: 2
+k8s_min_memory_mb: 1700             # kubeadm's own floor
+
+# --- Host security ---------------------------------------------------------------------------------
+k8s_selinux_mode: enforcing         # enforcing | permissive
+k8s_firewalld: true
+k8s_firewalld_zone: ""              # blank = the default zone (FedoraServer on Fedora Server)
+k8s_firewalld_ports_all:            # every node
+  - 10250/tcp                       # kubelet
+  - 10256/tcp                       # kube-proxy health
+  - 8472/udp                        # flannel VXLAN
+  - 30000-32767/tcp                 # NodePorts
+k8s_firewalld_ports_control:        # control planes
+  - 6443/tcp                        # API server
+  - 2379-2380/tcp                   # etcd client/peer
+  - 10257/tcp                       # controller-manager
+  - 10259/tcp                       # scheduler
+
+# --- VMs (provision.yml, on group kiss_k8s_hypervisor) ----------------------------------------------
+# VM mode is on when k8s_vm_ipam is nios, or static with k8s_vm_ip_start set. Otherwise the playbooks
+# use your own hosts from the inventory groups.
+k8s_vm_ipam: static                 # static (consecutive from k8s_vm_ip_start) | nios (Infoblox host records)
+k8s_vm_ip_start: ""                 # static: first node IP; control planes first, then workers
+k8s_vm_mode: "{{ k8s_vm_ipam == 'nios' or k8s_vm_ip_start | length > 0 }}"
+k8s_vm_prefix: "{{ k8s_nios_network.split('/')[1] if k8s_vm_ipam == 'nios' and '/' in k8s_nios_network else 24 }}"
+k8s_vm_gateway: ""                  # blank = no default route (true airgap); deploy.yml handles that
+k8s_vm_dns: []
+k8s_vm_domain: ""                   # e.g. lab.example; FQDN = <name>.<domain>
+k8s_vm_name_prefix: kiss            # kiss-cp1.., kiss-w1..
+k8s_vm_iso: ""                      # Fedora Server 45 DVD ISO on the hypervisor (the DVD, not netinst)
+k8s_vm_iso_sha256: ""               # optional; checked before the first install
+k8s_vm_bridge: br0
+k8s_vm_libvirt_uri: qemu:///system
+k8s_vm_become: true               # false = run virt-install/virsh as the SSH user (libvirt group)
+k8s_vm_work_dir: /var/lib/kiss-k8s/vms   # kickstart files on the hypervisor
+k8s_vm_disk_dir: /var/lib/libvirt/images
+k8s_vm_os_variant: fedora-unknown   # osinfo name; fedora45 once your osinfo-db knows it
+k8s_vm_timezone: UTC
+k8s_vm_user: kiss                   # created by kickstart: wheel, NOPASSWD sudo, key-only
+k8s_vm_ssh_pubkey: ""               # public key for k8s_vm_user (the machine credential's key)
+k8s_vm_ssh_args: "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"  # lab VMs get rebuilt
+k8s_vm_install_timeout: 3600
+# NIOS (k8s_vm_ipam: nios): one host record per node, <name>.<k8s_vm_domain>, plus <prefix>-api for the
+# VIP when there is more than one control plane and k8s_api_vip is blank. Needs k8s_vm_domain.
+k8s_nios_wapi: ""                   # e.g. https://nios.example.lan/wapi/v2.12
+k8s_nios_user: ""
+k8s_nios_password: ""               # vault / AAP credential
+k8s_nios_validate_certs: true
+k8s_nios_view: default              # DNS view
+k8s_nios_network_view: default
+k8s_nios_network: ""                # CIDR to allocate from, e.g. 192.0.2.0/24
+k8s_nios_candidates: 5              # addresses asked for per node; the first that doesn't answer ping wins
+
+k8s_vm_control: {vcpus: 2, memory_mb: 4096, disk_gb: 40}
+k8s_vm_worker: {vcpus: 2, memory_mb: 4096, disk_gb: 40}

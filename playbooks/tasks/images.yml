@@ -1,0 +1,13 @@
+---
+- name: Images containerd already has
+  ansible.builtin.command: ctr --namespace k8s.io images list --quiet
+  register: kd_have
+  changed_when: false
+
+- name: Import the bundle images that are missing
+  ansible.builtin.command:
+    argv: [ctr, --namespace, k8s.io, images, import, --platform, "linux/{{ kd_bundle.arch }}", "{{ k8s_bundle_dir }}/{{ item.file }}"]
+  loop: "{{ kd_bundle.images | rejectattr('name', 'in', kd_have.stdout_lines) | list }}"
+  loop_control:
+    label: "{{ item.name }}"
+  changed_when: true

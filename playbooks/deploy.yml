@@ -1,0 +1,161 @@
+---
+# Builds the cluster from the offline bundle. Nodes come from provision.yml's numbering
+# (k8s_vm_ip_start set) or from your inventory groups kiss_k8s_control / kiss_k8s_workers.
+#
+#   ansible-playbook playbooks/deploy.yml -i inventory.yml -e @vars.yml
+#
+# Idempotent: initialized nodes are left alone, new ones join, so raising k8s_worker_count (and
+# rerunning provision.yml + deploy.yml) grows the cluster.
+- name: Cluster node list
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  roles:
+    - k8s
+  tasks:
+    - name: Node list from the VM counts
+      ansible.builtin.include_tasks: tasks/node_inventory.yml
+      when: k8s_vm_mode | bool
+
+- name: Prepare every node
+  hosts: kiss_k8s
+  become: true
+  roles:
+    - k8s
+  handlers:
+    - name: Restart containerd
+      ansible.builtin.systemd_service:
+        name: containerd
+        state: restarted
+
+    - name: Restart kubelet
+      ansible.builtin.systemd_service:
+        name: kubelet
+        state: restarted
+      when: kd_joined | default(false)
+
+    - name: Restart keepalived
+      ansible.builtin.systemd_service:
+        name: keepalived
+        state: restarted
+  tasks:
+    - name: Preflight
+      ansible.builtin.include_tasks: tasks/preflight.yml
+
+    - name: Already a cluster member?
+      ansible.builtin.stat:
+        path: /etc/kubernetes/kubelet.conf
+      register: kd_kubelet_conf
+
+    - name: Membership fact
+      ansible.builtin.set_fact:
+        kd_joined: "{{ kd_kubelet_conf.stat.exists }}"
+
+    - name: Stage the bundle
+      ansible.builtin.include_tasks: tasks/bundle_stage.yml
+
+    - name: Packages from the bundle
+      ansible.builtin.include_tasks: tasks/packages.yml
+
+    - name: Host preparation
+      ansible.builtin.include_tasks: tasks/host_prep.yml
+
+    - name: Runtime and Kubernetes binaries
+      ansible.builtin.include_tasks: tasks/runtime.yml
+
+    - name: SELinux
+      ansible.builtin.include_tasks: tasks/selinux.yml
+
+    - name: Firewalld
+      ansible.builtin.include_tasks: tasks/firewalld.yml
+      when: k8s_firewalld | bool
+
+    - name: Apply pending restarts
+      ansible.builtin.meta: flush_handlers
+
+    - name: Containerd running
+      ansible.builtin.systemd_service:
+        name: containerd
+        state: started
+        enabled: true
+
+    # kubeadm starts kubelet itself; enabled now so it comes back after a reboot.
+    - name: Kubelet enabled
+      ansible.builtin.systemd_service:
+        name: kubelet
+        enabled: true
+
+    - name: Images into containerd
+      ansible.builtin.include_tasks: tasks/images.yml
+
+    - name: API VIP
+      ansible.builtin.include_tasks: tasks/keepalived.yml
+      when: kd_ha and kd_is_control
+
+- name: First control plane
+  hosts: kiss_k8s_control[0]
+  become: true
+  roles:
+    - k8s
+  tasks:
+    - name: Initialize
+      ansible.builtin.include_tasks: tasks/init.yml
+
+# etcd adds members one at a time.
+- name: Other control planes
+  hosts: kiss_k8s_control[1:]
+  become: true
+  serial: 1
+  roles:
+    - k8s
+  tasks:
+    - name: Join as control plane
+      ansible.builtin.include_tasks: tasks/join.yml
+      when: not kd_joined
+
+- name: Workers
+  hosts: kiss_k8s_workers
+  become: true
+  roles:
+    - k8s
+  tasks:
+    - name: Join as worker
+      ansible.builtin.include_tasks: tasks/join.yml
+      when: not kd_joined
+
+- name: Cluster ready
+  hosts: kiss_k8s_control[0]
+  become: true
+  roles:
+    - k8s
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  tasks:
+    - name: Every node registered
+      ansible.builtin.command: kubectl get nodes --output name
+      register: kd_nodes
+      changed_when: false
+      until: kd_nodes.stdout_lines | length == groups['kiss_k8s'] | length
+      retries: 30
+      delay: 10
+
+    - name: Every node Ready
+      ansible.builtin.command: kubectl wait --for=condition=Ready node --all --timeout=600s
+      changed_when: false
+
+    # Available, not rollout status: a rollout that once exceeded its progress deadline (e.g. before
+    # Flannel was up) keeps reporting that even after its pods are fine.
+    - name: CoreDNS available
+      ansible.builtin.command: kubectl --namespace kube-system wait --for=condition=Available deployment/coredns --timeout=300s
+      changed_when: false
+
+    - name: Nodes
+      ansible.builtin.command: kubectl get nodes --output wide
+      register: kd_wide
+      changed_when: false
+
+    - name: Done
+      ansible.builtin.debug:
+        msg: "{{ ['KISS Kubernetes ' ~ k8s_version ~ ': ' ~ groups['kiss_k8s_control'] | length ~ ' control plane(s), '
+                  ~ groups['kiss_k8s_workers'] | default([]) | length ~ ' worker(s), API https://' ~ kd_endpoint ~ ':' ~ k8s_api_port]
+                 + kd_wide.stdout_lines + ['Next: verify.yml'] }}"

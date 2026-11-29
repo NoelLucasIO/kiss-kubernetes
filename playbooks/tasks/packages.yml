@@ -1,0 +1,35 @@
+---
+# RPMs come only from the bundle's repo, still GPG-checked against the Fedora keys already on the
+# node. dnf is called directly: the dnf5 Ansible module needs python3-libdnf5, which a fresh airgapped
+# node may not have.
+# Fedora 45 moved the keys to /usr/share/pki/rpm-gpg; older releases keep them in /etc/pki/rpm-gpg.
+- name: Fedora GPG key location
+  ansible.builtin.stat:
+    path: /usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-{{ ansible_facts['distribution_major_version'] }}-{{ ansible_facts['architecture'] }}
+    get_checksum: false
+  register: kd_gpg_usr
+
+- name: Local repo from the bundle (disabled; used by name only)
+  ansible.builtin.copy:
+    dest: /etc/yum.repos.d/kiss-k8s.repo
+    mode: "0644"
+    content: |
+      # KISS Kubernetes offline bundle (deploy.yml)
+      [kiss-k8s]
+      name=KISS Kubernetes offline bundle
+      baseurl=file://{{ k8s_bundle_dir }}/rpms
+      enabled=0
+      gpgcheck=1
+      gpgkey=file://{{ '/usr/share/pki/rpm-gpg' if kd_gpg_usr.stat.exists else '/etc/pki/rpm-gpg' }}/RPM-GPG-KEY-fedora-$releasever-$basearch
+
+- name: Installed packages
+  ansible.builtin.package_facts:
+    manager: rpm
+
+- name: Install the missing ones from the bundle only
+  ansible.builtin.command:
+    argv: "{{ ['dnf', '-y', '--repo=kiss-k8s', 'install'] + kd_missing }}"
+  vars:
+    kd_missing: "{{ kd_bundle.rpms | reject('in', ansible_facts['packages']) | list }}"
+  when: kd_missing | length > 0
+  changed_when: true

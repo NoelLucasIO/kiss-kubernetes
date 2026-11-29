@@ -1,0 +1,44 @@
+- question_name: Prefix length
+  question_description: With nios, taken from the NIOS network when that is set
+  variable: k8s_vm_prefix
+  type: integer
+  required: true
+  default: {{ k8s_vm_prefix | int }}
+  min: 8
+  max: 30
+- question_name: Gateway
+  question_description: Blank = no default route (true airgap)
+  variable: k8s_vm_gateway
+  type: text
+  required: false
+  default: {{ k8s_vm_gateway | to_json }}
+  max: 15
+- question_name: DNS servers
+  question_description: Comma separated, may be blank
+  variable: k8s_vm_dns
+  type: text
+  required: false
+  default: {{ (k8s_vm_dns if k8s_vm_dns is string else k8s_vm_dns | join(',')) | to_json }}
+  max: 128
+- question_name: Fedora Server DVD ISO on the hypervisor
+  variable: k8s_vm_iso
+  type: text
+  required: true
+  default: {{ k8s_vm_iso | to_json }}
+  min: 1
+  max: 512
+- question_name: Bridge
+  variable: k8s_vm_bridge
+  type: text
+  required: true
+  default: {{ k8s_vm_bridge | to_json }}
+  min: 1
+  max: 15
+- question_name: SSH public key for the VM user
+  question_description: Must match the machine credential's private key
+  variable: k8s_vm_ssh_pubkey
+  type: textarea
+  required: true
+  default: {{ k8s_vm_ssh_pubkey | to_json }}
+  min: 20
+  max: 2048

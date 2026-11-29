@@ -1,0 +1,62 @@
+---
+- name: Node is Fedora x86_64, release {{ k8s_fedora_release }}
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['distribution'] == 'Fedora'
+      - ansible_facts['distribution_major_version'] == k8s_fedora_release | string
+      - ansible_facts['architecture'] == 'x86_64'
+    fail_msg: >-
+      {{ inventory_hostname }} is {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_major_version'] }}
+      {{ ansible_facts['architecture'] }}; KISS Kubernetes targets Fedora {{ k8s_fedora_release }} x86_64.
+
+- name: Unified cgroup hierarchy
+  ansible.builtin.stat:
+    path: /sys/fs/cgroup/cgroup.controllers
+  register: kd_cgroup2
+  failed_when: not kd_cgroup2.stat.exists
+
+- name: Enough CPU and memory, valid node name, address on this host
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['processor_vcpus'] | int >= k8s_min_cpus | int
+      - ansible_facts['memtotal_mb'] | int >= k8s_min_memory_mb | int
+      - k8s_node_name is ansible.builtin.regex('^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$')
+      - k8s_advertise_address in ansible_facts['all_ipv4_addresses']
+    fail_msg: >-
+      {{ inventory_hostname }}: {{ ansible_facts['processor_vcpus'] }} vCPU / {{ ansible_facts['memtotal_mb'] }} MB
+      (need {{ k8s_min_cpus }} / {{ k8s_min_memory_mb }}), node name '{{ k8s_node_name }}',
+      advertise address {{ k8s_advertise_address }} (host has {{ ansible_facts['all_ipv4_addresses'] | join(', ') }}).
+
+- name: API VIP (from NIOS via node_inventory, else k8s_api_vip)
+  ansible.builtin.set_fact:
+    kd_vip: "{{ kiss_api_vip | default('', true) or k8s_api_vip }}"
+
+- name: Cluster shape is valid
+  ansible.builtin.assert:
+    that:
+      - groups['kiss_k8s_control'] | default([]) | length in [1, 3, 5]
+      - groups['kiss_k8s_control'] | length == 1 or kd_vip | length > 0
+      - kd_vip not in (groups['kiss_k8s'] | map('extract', hostvars, 'k8s_advertise_address') | list)
+    fail_msg: >-
+      Need 1, 3 or 5 hosts in kiss_k8s_control (have {{ groups['kiss_k8s_control'] | default([]) | length }})
+      and, with more than one, a k8s_api_vip that is not a node address.
+  run_once: true
+
+- name: Interface that carries the advertise address
+  ansible.builtin.set_fact:
+    kd_iface: >-
+      {{ ansible_facts['interfaces'] | map('regex_replace', '[-.]', '_') | map('extract', ansible_facts)
+         | selectattr('ipv4', 'defined') | selectattr('ipv4.address', 'equalto', k8s_advertise_address)
+         | map(attribute='device') | first }}
+    kd_iface_prefix: >-
+      {{ ansible_facts['interfaces'] | map('regex_replace', '[-.]', '_') | map('extract', ansible_facts)
+         | selectattr('ipv4', 'defined') | selectattr('ipv4.address', 'equalto', k8s_advertise_address)
+         | map(attribute='ipv4.prefix') | first }}
+    kd_is_control: "{{ inventory_hostname in groups['kiss_k8s_control'] }}"
+    kd_ha: "{{ groups['kiss_k8s_control'] | length > 1 }}"
+    kd_first_cp: "{{ groups['kiss_k8s_control'] | first }}"
+    kd_endpoint: >-
+      {{ kd_vip if groups['kiss_k8s_control'] | length > 1
+         else hostvars[groups['kiss_k8s_control'] | first].k8s_advertise_address }}
+    # No workers: control planes take workloads (no NoSchedule taint), as in the old single node.
+    kd_cp_schedulable: "{{ groups['kiss_k8s_workers'] | default([]) | length == 0 }}"

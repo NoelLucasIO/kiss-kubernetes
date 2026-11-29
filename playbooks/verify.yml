@@ -1,0 +1,182 @@
+---
+# Checks the cluster end to end and fails on any FAIL line. Safe to run any time.
+#
+#   ansible-playbook playbooks/verify.yml -i inventory.yml -e @vars.yml
+- name: Cluster node list
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  roles:
+    - k8s
+  tasks:
+    - name: Node list from the VM counts
+      ansible.builtin.include_tasks: tasks/node_inventory.yml
+      when: k8s_vm_mode | bool
+
+- name: Node checks
+  hosts: kiss_k8s
+  become: true
+  gather_facts: false
+  roles:
+    - k8s
+  tasks:
+    - name: Host state
+      ansible.builtin.shell: |
+        set -o pipefail
+        echo "swap=$(swapon --noheadings --show=NAME | wc -l)"
+        echo "selinux=$(getenforce | tr '[:upper:]' '[:lower:]')"
+        echo "firewalld=$(systemctl is-active firewalld || true)"
+        echo "containerd=$(systemctl is-active containerd || true)"
+        echo "kubelet=$(systemctl is-active kubelet || true)"
+        echo "ip_forward=$(sysctl -n net.ipv4.ip_forward)"
+        echo "bridge_nf=$(sysctl -n net.bridge.bridge-nf-call-iptables)"
+        # AVC denials since boot; ausearch exits 1 when there are none
+        echo "avc=$(ausearch --message AVC,USER_AVC --start boot --format raw 2>/dev/null | grep -c 'avc:' || true)"
+      args:
+        executable: /bin/bash
+      register: kv_host
+      changed_when: false
+
+    - name: Results for this node
+      ansible.builtin.set_fact:
+        kv_results:
+          - {check: swap off, ok: "{{ kv_h.swap == '0' }}", detail: "{{ kv_h.swap }} swap device(s)"}
+          - {check: "SELinux {{ k8s_selinux_mode }}", ok: "{{ kv_h.selinux == k8s_selinux_mode }}", detail: "{{ kv_h.selinux }}"}
+          - {check: "firewalld {{ 'active' if k8s_firewalld | bool else 'n/a' }}",
+             ok: "{{ kv_h.firewalld == 'active' or not k8s_firewalld | bool }}", detail: "{{ kv_h.firewalld }}"}
+          - {check: containerd active, ok: "{{ kv_h.containerd == 'active' }}", detail: "{{ kv_h.containerd }}"}
+          - {check: kubelet active, ok: "{{ kv_h.kubelet == 'active' }}", detail: "{{ kv_h.kubelet }}"}
+          - {check: forwarding sysctls, ok: "{{ kv_h.ip_forward == '1' and kv_h.bridge_nf == '1' }}",
+             detail: "ip_forward={{ kv_h.ip_forward }} bridge-nf-call-iptables={{ kv_h.bridge_nf }}"}
+          - {check: no SELinux denials since boot, ok: "{{ kv_h.avc == '0' }}",
+             detail: "{{ kv_h.avc }} (ausearch -m AVC,USER_AVC -ts boot -i)"}
+      vars:
+        kv_h: "{{ dict(kv_host.stdout_lines | map('split', '=', 1)) }}"
+
+- name: Cluster checks
+  hosts: kiss_k8s_control[0]
+  become: true
+  roles:
+    - k8s
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  vars:
+    kv_pod: kiss-dnstest
+    kv_selectors:
+      - {ns: kube-system, sel: component=etcd}
+      - {ns: kube-system, sel: component=kube-apiserver}
+      - {ns: kube-system, sel: component=kube-controller-manager}
+      - {ns: kube-system, sel: component=kube-scheduler}
+      - {ns: kube-system, sel: k8s-app=kube-proxy}
+      - {ns: kube-system, sel: k8s-app=kube-dns}
+      - {ns: kube-flannel, sel: app=flannel}
+  tasks:
+    - name: Bundle manifest (test image name)
+      ansible.builtin.slurp:
+        src: "{{ k8s_bundle_dir }}/bundle-manifest.json"
+      register: kv_manifest
+
+    - name: Node readiness
+      ansible.builtin.command:
+        argv: [kubectl, get, nodes, --output, 'jsonpath={range .items[*]}{.metadata.name}={.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}']
+      register: kv_nodes
+      changed_when: false
+
+    - name: System pods Ready
+      ansible.builtin.command: kubectl --namespace {{ item.ns }} wait --for=condition=Ready pod --selector {{ item.sel }} --timeout=120s
+      loop: "{{ kv_selectors }}"
+      register: kv_pods
+      changed_when: false
+      failed_when: false
+
+    - name: API endpoint health
+      vars:
+        kv_vip: "{{ kiss_api_vip | default('', true) or k8s_api_vip }}"
+        kv_api_host: "{{ kv_vip if groups['kiss_k8s_control'] | length > 1 else k8s_advertise_address }}"
+      ansible.builtin.uri:
+        url: "https://{{ kv_api_host }}:{{ k8s_api_port }}/readyz"
+        validate_certs: false
+        return_content: true
+      register: kv_readyz
+      failed_when: false
+
+    - name: DNS through a pod (Service IP, CoreDNS, pod network)
+      block:
+        - name: Clean slate
+          ansible.builtin.command: kubectl delete pod {{ kv_pod }} --ignore-not-found --wait=true
+          changed_when: false
+
+        - name: Test pod
+          ansible.builtin.command:
+            argv: [kubectl, run, "{{ kv_pod }}", --image, "{{ kv_test_image }}", --image-pull-policy, Never,
+                   --restart, Never, --command, --, nslookup, "kubernetes.default.svc.{{ k8s_dns_domain }}."]
+          vars:
+            kv_test_image: "{{ (kv_manifest.content | b64decode | from_json).test_image }}"
+          changed_when: true
+
+        - name: Wait for it to finish
+          ansible.builtin.command: kubectl wait pod/{{ kv_pod }} --for=jsonpath={.status.phase}=Succeeded --timeout=120s
+          register: kv_dns_wait
+          changed_when: false
+          failed_when: false
+
+        - name: Its output
+          ansible.builtin.command: kubectl logs {{ kv_pod }}
+          register: kv_dns_log
+          changed_when: false
+          failed_when: false
+      always:
+        - name: Remove the test pod
+          ansible.builtin.command: kubectl delete pod {{ kv_pod }} --ignore-not-found --wait=false
+          changed_when: false
+
+    - name: Cluster results
+      ansible.builtin.set_fact:
+        kv_cluster:
+          - check: "all {{ groups['kiss_k8s'] | length }} nodes Ready"
+            ok: "{{ kv_nodes.stdout_lines | select('search', '=True$') | list | length == groups['kiss_k8s'] | length }}"
+            detail: "{{ kv_nodes.stdout_lines | join(' ') }}"
+          - check: API /readyz on the cluster endpoint
+            ok: "{{ kv_readyz.status | default(0) == 200 }}"
+            detail: "{{ kv_readyz.url | default('') }} -> {{ kv_readyz.status | default('no answer') }}"
+          - check: DNS lookup from a pod
+            ok: "{{ kv_dns_wait.rc == 0 }}"
+            detail: "{{ kv_dns_log.stdout_lines | default([]) | select('search', 'Address') | list | join(' ') or kv_dns_wait.stderr | default('') }}"
+
+    - name: System pod results
+      ansible.builtin.set_fact:
+        kv_cluster: "{{ kv_cluster + [{'check': 'pods Ready: ' ~ item.item.ns ~ '/' ~ item.item.sel, 'ok': item.rc == 0,
+                                       'detail': (item.stdout_lines | length) ~ ' pod(s)' if item.rc == 0 else item.stderr}] }}"
+      loop: "{{ kv_pods.results }}"
+      loop_control:
+        label: "{{ item.item.sel }}"
+
+- name: Summary
+  hosts: kiss_k8s_control[0]
+  gather_facts: false
+  tasks:
+    - name: Node lines
+      ansible.builtin.set_fact:
+        kv_report: >-
+          {{ kv_report | default([]) + [('PASS' if item.1.ok | bool else 'FAIL') ~ '  ' ~ item.0.inventory_hostname
+                                        ~ ': ' ~ item.1.check ~ ' (' ~ item.1.detail ~ ')'] }}
+      loop: "{{ groups['kiss_k8s'] | map('extract', hostvars) | subelements('kv_results') }}"
+      loop_control:
+        label: "{{ item.0.inventory_hostname }}: {{ item.1.check }}"
+
+    - name: Cluster lines
+      ansible.builtin.set_fact:
+        kv_report: "{{ kv_report + [('PASS' if item.ok | bool else 'FAIL') ~ '  cluster: ' ~ item.check ~ ' (' ~ item.detail ~ ')'] }}"
+      loop: "{{ kv_cluster }}"
+      loop_control:
+        label: "{{ item.check }}"
+
+    - name: Report
+      ansible.builtin.debug:
+        msg: "{{ kv_report }}"
+
+    - name: No failures
+      ansible.builtin.assert:
+        that: kv_report | select('match', '^FAIL') | list | length == 0
+        fail_msg: "{{ kv_report | select('match', '^FAIL') | list | length }} check(s) failed, see the report above."
+        success_msg: "KISS Kubernetes cluster is healthy ({{ kv_report | length }} checks)."

@@ -1,0 +1,11 @@
+# local inventory, site values, AAP connection
+inventory.yml
+vars.yml
+aap.local.yml
+# bundle archives fetched to the controller
+*.tar
+*.tar.sha256
+# tooling output
+.ansible/
+__pycache__/
+*.retry

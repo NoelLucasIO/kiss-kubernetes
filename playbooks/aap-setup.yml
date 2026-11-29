@@ -1,0 +1,169 @@
+---
+# Creates/updates the KISS Kubernetes job templates in AAP (controller API, built-in modules only):
+#   KISS K8s bundle      bundle.yml      build the offline bundle on the builder
+#   KISS K8s cluster     site.yml        VMs + cluster + checks in one job
+#   KISS K8s deploy      deploy.yml      cluster only (existing hosts, or VMs already provisioned)
+#   KISS K8s verify      verify.yml
+#   KISS K8s reset       destroy.yml     kubeadm reset (optional purge)
+#   KISS K8s VM destroy  vm_destroy.yml  delete the VMs and disks
+# Idempotent: rerun after changing defaults to refresh the surveys.
+#
+#   ansible-playbook playbooks/aap-setup.yml -e @aap.local.yml [-e @vars.yml]
+#   aap.local.yml (git-ignored): aap_url, and aap_token (user menu -> API tokens, write scope)
+#   or aap_user + aap_password where the gateway allows Basic auth.
+#
+# The AAP inventory needs the groups kiss_k8s_builder and kiss_k8s_hypervisor (and, for existing
+# hosts, kiss_k8s_control / kiss_k8s_workers under kiss_k8s). VM-mode nodes are added at run time.
+- name: AAP job templates for KISS Kubernetes
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  roles:
+    - k8s
+  vars:
+    aap_api: "{{ aap_url }}/api/controller/v2"
+    aap_project: kiss-kubernetes
+    aap_inventory: homelab
+    aap_nios_credential: ""       # name of a "KISS K8s NIOS" credential to attach, if you use nios
+    aap_machine_credential: ""    # SSH key for builder, hypervisor and nodes (k8s_vm_ssh_pubkey's pair)
+    aap_ee: ""                    # execution environment name; blank = project/org default
+    aap_builder_host: ""          # default for "Fetch the bundle from"
+    aap_sv: "{{ playbook_dir }}/templates/aap"
+  module_defaults:
+    ansible.builtin.uri:
+      headers: "{{ {'Authorization': 'Bearer ' ~ aap_token} if aap_token | default('') | length > 0 else omit }}"
+      user: "{{ omit if aap_token | default('') | length > 0 else aap_user }}"
+      password: "{{ omit if aap_token | default('') | length > 0 else aap_password }}"
+      force_basic_auth: "{{ aap_token | default('') | length == 0 }}"
+      validate_certs: "{{ aap_validate_certs | default(true) }}"
+      body_format: json
+      return_content: true
+      status_code: [200, 201, 204]
+  tasks:
+    - name: AAP connection settings given
+      ansible.builtin.assert:
+        that:
+          - aap_url is defined
+          - aap_token | default('') | length > 0 or (aap_user is defined and aap_password is defined)
+        fail_msg: "Set aap_url and either aap_token or aap_user + aap_password (e.g. in a git-ignored aap.local.yml)."
+
+    - name: Who am I in AAP? (fails fast on bad credentials)
+      ansible.builtin.uri:
+        url: "{{ aap_api }}/me/"
+      register: aap_me
+
+    # NIOS user + password for k8s_vm_ipam=nios, injected as extra vars. Create one credential of
+    # this type and attach it to the templates in AAP (or set aap_nios_credential and rerun).
+    - name: Credential type exists?
+      ansible.builtin.uri:
+        url: "{{ aap_api }}/credential_types/?name={{ 'KISS K8s NIOS' | urlencode }}"
+      register: aap_ct
+
+    - name: Create or update the credential type
+      ansible.builtin.uri:
+        url: "{{ aap_api }}/credential_types/{{ (aap_ct.json.results[0].id ~ '/') if aap_ct.json.count else '' }}"
+        method: "{{ 'PATCH' if aap_ct.json.count else 'POST' }}"
+        body:
+          name: KISS K8s NIOS
+          kind: cloud
+          description: Infoblox NIOS WAPI account for KISS Kubernetes node addresses
+          inputs:
+            fields:
+              - {id: nios_user, label: NIOS user, type: string}
+              - {id: nios_password, label: NIOS password, type: string, secret: true}
+            required: [nios_user, nios_password]
+          injectors:
+            extra_vars:
+              k8s_nios_user: "{% raw %}{{ nios_user }}{% endraw %}"
+              k8s_nios_password: "{% raw %}{{ nios_password }}{% endraw %}"
+      changed_when: true
+
+    - name: Project and inventory ids
+      ansible.builtin.uri:
+        url: "{{ aap_api }}/{{ item.kind }}/?name={{ item.name | urlencode }}"
+      loop:
+        - {kind: projects, name: "{{ aap_project }}"}
+        - {kind: inventories, name: "{{ aap_inventory }}"}
+      register: aap_ids
+
+    - name: Both found
+      ansible.builtin.assert:
+        that: aap_ids.results | map(attribute='json.count') | min > 0
+        fail_msg: "Project '{{ aap_project }}' or inventory '{{ aap_inventory }}' not found in AAP."
+
+    - name: Sync project {{ aap_project }}
+      ansible.builtin.uri:
+        url: "{{ aap_api }}/projects/{{ aap_ids.results[0].json.results[0].id }}/update/"
+        method: POST
+        status_code: [202]
+      register: aap_sync
+      changed_when: true
+
+    - name: Wait for the sync
+      ansible.builtin.uri:
+        url: "{{ aap_api }}/project_updates/{{ aap_sync.json.id }}/"
+      register: aap_sync_job
+      until: aap_sync_job.json.status in ['successful', 'failed', 'error', 'canceled']
+      retries: 60
+      delay: 5
+
+    - name: Playbooks the project offers
+      ansible.builtin.uri:
+        url: "{{ aap_api }}/projects/{{ aap_ids.results[0].json.results[0].id }}/playbooks/"
+      register: aap_playbooks
+
+    - name: The project has KISS Kubernetes
+      ansible.builtin.assert:
+        that:
+          - aap_sync_job.json.status == 'successful'
+          - "'playbooks/site.yml' in aap_playbooks.json"
+        fail_msg: "Project '{{ aap_project }}' sync {{ aap_sync_job.json.status }}, or it has no playbooks/site.yml."
+
+    - name: Execution environment id
+      ansible.builtin.uri:
+        url: "{{ aap_api }}/execution_environments/?name={{ aap_ee | urlencode }}"
+      register: aap_ee_q
+      when: aap_ee | length > 0
+
+    - name: Credential ids
+      ansible.builtin.uri:
+        url: "{{ aap_api }}/credentials/?name={{ item | urlencode }}"
+      loop: "{{ [aap_machine_credential, aap_nios_credential] | select | list }}"
+      register: aap_cred_q
+      failed_when: aap_cred_q.json.count | default(0) == 0
+
+    - name: Survey fragments
+      ansible.builtin.set_fact:
+        aap_s: "{{ aap_s | default({}) | combine({item: lookup('ansible.builtin.template', aap_sv ~ '/survey-' ~ item ~ '.yml.j2') | from_yaml}) }}"
+      loop: [bundle, nodes, vm, deploy, destroy, vm-destroy]
+
+    - name: Create or update the job templates
+      ansible.builtin.include_tasks: tasks/aap_job_template.yml
+      loop:
+        - name: KISS K8s bundle
+          playbook: playbooks/bundle.yml
+          description: Build the offline bundle (binaries, images, RPMs) on the internet-connected builder
+          survey: "{{ aap_s.bundle }}"
+        - name: KISS K8s cluster
+          playbook: playbooks/site.yml
+          description: Create the VMs, build the cluster from the bundle, verify it
+          survey: "{{ aap_s.nodes + aap_s.vm + aap_s.deploy }}"
+        - name: KISS K8s deploy
+          playbook: playbooks/deploy.yml
+          description: Build or grow the cluster from the bundle (existing hosts, or VMs already created)
+          survey: "{{ aap_s.nodes + aap_s.deploy }}"
+        - name: KISS K8s verify
+          playbook: playbooks/verify.yml
+          description: End-to-end checks; fails on any FAIL line
+          survey: "{{ aap_s.nodes }}"
+        - name: KISS K8s reset
+          playbook: playbooks/destroy.yml
+          description: kubeadm reset on every node (optionally purge runtime, binaries, bundle)
+          survey: "{{ aap_s.nodes + aap_s.destroy }}"
+        - name: KISS K8s VM destroy
+          playbook: playbooks/vm_destroy.yml
+          description: Delete the cluster VMs and their disks
+          survey: "{{ aap_s.nodes + aap_s['vm-destroy'] }}"
+      loop_control:
+        loop_var: aap_jt
+        label: "{{ aap_jt.name }}"

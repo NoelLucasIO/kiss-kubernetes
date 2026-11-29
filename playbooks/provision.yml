@@ -1,0 +1,152 @@
+---
+# Creates the cluster VMs on a KVM host (group kiss_k8s_hypervisor), unattended, from the
+# Fedora Server 45 DVD ISO (no network install source, no cloud image: works fully offline).
+#
+#   ansible-playbook playbooks/provision.yml -i inventory.yml -e @vars.yml
+#
+# How many: k8s_control_plane_count (1, 3, 5) + k8s_worker_count (0..N). Names and addresses are
+# derived from k8s_vm_name_prefix and k8s_vm_ip_start, control planes first. Reruns skip VMs that
+# exist. Each VM is tagged in its libvirt description so vm_destroy.yml only removes its own.
+- name: Cluster node list
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  roles:
+    - k8s
+  tasks:
+    - name: VM mode is on
+      ansible.builtin.assert:
+        that: k8s_vm_mode | bool
+        fail_msg: >-
+          Set k8s_vm_ipam=nios, or k8s_vm_ipam=static with k8s_vm_ip_start. For your own hosts skip
+          provision.yml and run deploy.yml.
+
+    - name: Build the node list (NIOS records are created here only)
+      ansible.builtin.include_tasks: tasks/node_inventory.yml
+      vars:
+        kni_create: true
+
+- name: KISS Kubernetes VMs
+  hosts: kiss_k8s_hypervisor
+  become: "{{ k8s_vm_become | default(true) | bool }}"
+  gather_facts: false
+  roles:
+    - k8s
+  vars:
+    kp_nodes: "{{ groups['kiss_k8s'] | default([]) }}"
+    kp_work: "{{ k8s_vm_work_dir }}"
+  tasks:
+    - name: One hypervisor at a time is supported
+      ansible.builtin.assert:
+        that: groups['kiss_k8s_hypervisor'] | length == 1
+        fail_msg: "Put exactly one host in kiss_k8s_hypervisor."
+
+    - name: VM inputs present
+      ansible.builtin.assert:
+        that:
+          - k8s_vm_iso | length > 0
+          - k8s_vm_ssh_pubkey is ansible.builtin.regex('^(ssh-|ecdsa-|sk-)')
+        fail_msg: "Set k8s_vm_iso (Fedora Server {{ k8s_fedora_release }} DVD ISO path on the hypervisor) and k8s_vm_ssh_pubkey."
+
+    - name: Hypervisor tools present
+      ansible.builtin.shell: command -v virt-install virsh  # noqa: command-instead-of-shell (command -v is a shell builtin)
+      changed_when: false
+      register: kp_tools
+      failed_when: kp_tools.stdout_lines | length < 2
+
+    - name: ISO present
+      ansible.builtin.stat:
+        path: "{{ k8s_vm_iso }}"
+        get_checksum: "{{ k8s_vm_iso_sha256 | length > 0 }}"
+        checksum_algorithm: sha256
+      register: kp_iso
+      failed_when: >-
+        not kp_iso.stat.exists
+        or (k8s_vm_iso_sha256 | length > 0 and kp_iso.stat.checksum != k8s_vm_iso_sha256 | lower)
+
+    - name: Bridge exists, {{ k8s_vm_bridge }}
+      ansible.builtin.stat:
+        path: "/sys/class/net/{{ k8s_vm_bridge }}/bridge"
+      register: kp_br
+      failed_when: not kp_br.stat.exists
+
+    - name: Existing domains
+      ansible.builtin.command: virsh --connect {{ k8s_vm_libvirt_uri }} list --all --name
+      register: kp_domains
+      changed_when: false
+
+    - name: Kickstart directory
+      ansible.builtin.file:
+        path: "{{ kp_work }}/{{ item }}"
+        state: directory
+        mode: "0700"
+      loop: "{{ kp_nodes }}"
+
+    - name: Kickstart per node
+      ansible.builtin.template:
+        src: "templates/ks.cfg.j2"
+        dest: "{{ kp_work }}/{{ item }}/ks.cfg"
+        mode: "0600"
+      loop: "{{ kp_nodes }}"
+      vars:
+        kp_host: "{{ hostvars[item] }}"
+
+    - name: Install the new VMs (in parallel)
+      ansible.builtin.command:
+        argv:
+          - virt-install
+          - --connect={{ k8s_vm_libvirt_uri }}
+          - --name={{ item }}
+          - --metadata=description=kiss-kubernetes {{ hostvars[item].k8s_node_role }} node
+          - --vcpus={{ kp_size.vcpus }}
+          - --memory={{ kp_size.memory_mb }}
+          - --cpu=host-passthrough
+          - --machine=q35
+          - --os-variant={{ k8s_vm_os_variant }}
+          - --disk=path={{ k8s_vm_disk_dir }}/{{ item }}.qcow2,size={{ kp_size.disk_gb }},format=qcow2,bus=virtio
+          - --network=bridge={{ k8s_vm_bridge }},model=virtio
+          - --graphics=none
+          - --location={{ k8s_vm_iso }}
+          - --initrd-inject={{ kp_work }}/{{ item }}/ks.cfg
+          - --extra-args=inst.ks=file:/ks.cfg inst.text console=ttyS0,115200n8
+          - --noautoconsole
+          - --wait=-1
+          - --autostart
+      vars:
+        kp_size: "{{ k8s_vm_control if hostvars[item].k8s_node_role == 'control' else k8s_vm_worker }}"
+      loop: "{{ kp_nodes | reject('in', kp_domains.stdout_lines) | list }}"
+      # Staggered: concurrent --location installs race to create libvirt's shared "boot-scratch"
+      # pool (seen as a non-root libvirt user). Once the first has made it the rest are fine, and
+      # the installs themselves still overlap.
+      loop_control:
+        pause: 20
+      async: "{{ k8s_vm_install_timeout | int }}"
+      poll: 0
+      register: kp_jobs
+      changed_when: true
+
+    - name: Wait for the installs
+      ansible.builtin.async_status:
+        jid: "{{ item.ansible_job_id }}"
+      loop: "{{ kp_jobs.results | selectattr('ansible_job_id', 'defined') | list }}"
+      loop_control:
+        label: "{{ item.item }}"
+      register: kp_wait
+      until: kp_wait.finished
+      retries: "{{ (k8s_vm_install_timeout | int / 20) | int }}"
+      delay: 20
+
+    - name: VMs running
+      ansible.builtin.command: virsh --connect {{ k8s_vm_libvirt_uri }} start {{ item }}
+      loop: "{{ kp_nodes }}"
+      register: kp_start
+      changed_when: kp_start.rc == 0
+      failed_when: kp_start.rc != 0 and 'already active' not in kp_start.stderr
+
+- name: Wait for the new nodes
+  hosts: kiss_k8s
+  gather_facts: false
+  tasks:
+    - name: SSH answers
+      ansible.builtin.wait_for_connection:
+        timeout: 600

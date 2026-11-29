@@ -1,0 +1,12 @@
+- {question_name: Kubernetes, variable: k8s_version, type: text, required: true, default: {{ k8s_version | to_json }}, min: 5, max: 16}
+- {question_name: containerd, variable: k8s_containerd_version, type: text, required: true, default: {{ k8s_containerd_version | to_json }}, min: 5, max: 16}
+- {question_name: runc, variable: k8s_runc_version, type: text, required: true, default: {{ k8s_runc_version | to_json }}, min: 5, max: 16}
+- {question_name: CNI plugins, variable: k8s_cni_plugins_version, type: text, required: true, default: {{ k8s_cni_plugins_version | to_json }}, min: 5, max: 16}
+- {question_name: crictl, variable: k8s_crictl_version, type: text, required: true, default: {{ k8s_crictl_version | to_json }}, min: 5, max: 16}
+- {question_name: Flannel, variable: k8s_flannel_version, type: text, required: true, default: {{ k8s_flannel_version | to_json }}, min: 5, max: 16}
+- question_name: Rebuild manifest, checksums and archive
+  variable: k8s_bundle_force
+  type: multiplechoice
+  required: true
+  default: "false"
+  choices: ["false", "true"]

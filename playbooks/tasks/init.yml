@@ -1,0 +1,104 @@
+---
+# First control plane: kubeadm init (once), kubeconfigs, Flannel, then join material for the rest.
+- name: Already initialized?
+  ansible.builtin.stat:
+    path: /etc/kubernetes/admin.conf
+  register: kd_admin_conf
+
+- name: Initialize the cluster
+  when: not kd_admin_conf.stat.exists
+  block:
+    # HA: control-plane certs go to the cluster encrypted with this key so the others can join.
+    - name: Certificate key for the other control planes
+      ansible.builtin.command: kubeadm certs certificate-key
+      register: kd_cert_key_out
+      changed_when: false
+      no_log: true
+      when: kd_ha
+
+    - name: Kubeadm init config
+      ansible.builtin.template:
+        src: "templates/kubeadm-init.yaml.j2"
+        dest: /etc/kiss-k8s/kubeadm-init.yaml
+        mode: "0600"
+      vars:
+        kd_cert_key: "{{ kd_cert_key_out.stdout | default('') }}"
+
+    - name: Run kubeadm init
+      ansible.builtin.command:
+        argv: "{{ ['kubeadm', 'init', '--config', '/etc/kiss-k8s/kubeadm-init.yaml'] + (['--upload-certs'] if kd_ha else []) }}"
+      changed_when: true
+
+- name: /root/.kube
+  ansible.builtin.file:
+    path: /root/.kube
+    state: directory
+    mode: "0700"
+
+- name: Kubeconfigs
+  ansible.builtin.include_tasks: kubeconfig.yml
+
+- name: Flannel
+  ansible.builtin.include_tasks: flannel.yml
+
+# --- join material, only when some node still has to join ----------------------------------------
+
+- name: Nodes still to join
+  ansible.builtin.set_fact:
+    kd_pending: >-
+      {{ groups['kiss_k8s'] | map('extract', hostvars) | rejectattr('inventory_hostname', 'equalto', inventory_hostname)
+         | rejectattr('kd_joined') | map(attribute='inventory_hostname') | list }}
+
+- name: Join material
+  when: kd_pending | length > 0
+  no_log: true
+  block:
+    - name: Bootstrap token (1 h)
+      ansible.builtin.command: kubeadm token create --ttl 1h
+      register: kd_token
+      changed_when: true
+
+    - name: CA public key hash
+      ansible.builtin.shell: >-
+        set -o pipefail &&
+        openssl x509 -pubkey -in /etc/kubernetes/pki/ca.crt
+        | openssl pkey -pubin -outform der | sha256sum | cut -d' ' -f1
+      args:
+        executable: /bin/bash
+      register: kd_ca_hash
+      changed_when: false
+
+    # Re-upload whenever control planes are waiting (uploaded certs expire after 2 h), with a fresh
+    # key. Always through a config file: without one, kubeadm needs a default route to pick a bind
+    # address, and an airgapped node may have none.
+    - name: Control-plane certs for the joining control planes
+      when: kd_pending | select('in', groups['kiss_k8s_control']) | list | length > 0
+      block:
+        - name: New certificate key
+          ansible.builtin.command: kubeadm certs certificate-key
+          register: kd_new_key
+          changed_when: false
+
+        - name: Upload config with that key
+          ansible.builtin.template:
+            src: templates/kubeadm-init.yaml.j2
+            dest: /etc/kiss-k8s/kubeadm-upload-certs.yaml
+            mode: "0600"
+          vars:
+            kd_cert_key: "{{ kd_new_key.stdout | trim }}"
+
+        - name: Upload the certs
+          ansible.builtin.command: kubeadm init phase upload-certs --upload-certs --config /etc/kiss-k8s/kubeadm-upload-certs.yaml
+          changed_when: true
+
+        - name: Remove the upload config
+          ansible.builtin.file:
+            path: /etc/kiss-k8s/kubeadm-upload-certs.yaml
+            state: absent
+
+    - name: Join facts
+      ansible.builtin.set_fact:
+        kd_join:
+          token: "{{ kd_token.stdout | trim }}"
+          ca_hash: "{{ kd_ca_hash.stdout | trim }}"
+          cert_key: "{{ kd_new_key.stdout | default('') | trim }}"

@@ -1,0 +1,90 @@
+---
+# One NIOS host record (A + PTR) for <kni_name>.<k8s_vm_domain>. Reused when it exists; otherwise,
+# when kni_create is true (provision.yml), the first NIOS-free address that also doesn't answer
+# ping is taken. Records are tagged "kiss-kubernetes <cluster>" so vm_destroy.yml removes only its own.
+- name: Record name for {{ kni_name }}
+  ansible.builtin.set_fact:
+    kni_fqdn: "{{ kni_name }}.{{ k8s_vm_domain }}"
+
+- name: NIOS lookup for {{ kni_name }}
+  ansible.builtin.uri:
+    url: "{{ k8s_nios_wapi }}/record:host?name={{ kni_fqdn }}&view={{ k8s_nios_view }}&_return_fields=name,ipv4addrs,comment"
+    user: "{{ k8s_nios_user }}"
+    password: "{{ k8s_nios_password }}"
+    force_basic_auth: true
+    validate_certs: "{{ k8s_nios_validate_certs | bool }}"
+  register: kna_existing
+
+- name: Reuse its address
+  ansible.builtin.set_fact:
+    kni_ips: "{{ kni_ips | default({}) | combine({kni_name: kna_existing.json[0].ipv4addrs[0].ipv4addr}) }}"
+  when: kna_existing.json | length > 0
+
+- name: No record and not allowed to create one
+  ansible.builtin.assert:
+    that: kna_existing.json | length > 0 or kni_create | default(false) or not kni_require | default(true)
+    fail_msg: "{{ kni_fqdn }} has no NIOS host record; run provision.yml first."
+
+- name: Allocate a new address
+  when: kna_existing.json | length == 0 and kni_create | default(false)
+  block:
+    - name: NIOS network {{ k8s_nios_network }}
+      ansible.builtin.uri:
+        url: "{{ k8s_nios_wapi }}/network?network={{ k8s_nios_network }}&network_view={{ k8s_nios_network_view }}"
+        user: "{{ k8s_nios_user }}"
+        password: "{{ k8s_nios_password }}"
+        force_basic_auth: true
+        validate_certs: "{{ k8s_nios_validate_certs | bool }}"
+      register: kna_net
+      failed_when: kna_net.json | length == 0
+
+    - name: Free addresses from NIOS
+      ansible.builtin.uri:
+        url: "{{ k8s_nios_wapi }}/{{ kna_net.json[0]._ref }}?_function=next_available_ip"
+        method: POST
+        body_format: json
+        body: {num: "{{ k8s_nios_candidates | int }}"}
+        user: "{{ k8s_nios_user }}"
+        password: "{{ k8s_nios_password }}"
+        force_basic_auth: true
+        validate_certs: "{{ k8s_nios_validate_certs | bool }}"
+      register: kna_free
+
+    # ping exit 1 = no reply. 0 (answers) and 2 (ping missing or broken) both rule an address out.
+    - name: Ping each candidate (catches devices with no NIOS record)
+      ansible.builtin.command: ping -c 2 -W 1 {{ item }}
+      loop: "{{ kna_free.json.ips }}"
+      register: kna_ping
+      changed_when: false
+      failed_when: false
+
+    - name: First silent address
+      ansible.builtin.set_fact:
+        kna_ip: "{{ kna_ping.results | selectattr('rc', 'equalto', 1) | map(attribute='item') | first | default('') }}"
+
+    - name: Found one
+      ansible.builtin.assert:
+        that: kna_ip | length > 0
+        fail_msg: "All {{ k8s_nios_candidates }} addresses NIOS offered in {{ k8s_nios_network }} answer ping (or ping failed)."
+
+    - name: Host record for {{ kni_name }}
+      ansible.builtin.uri:
+        url: "{{ k8s_nios_wapi }}/record:host"
+        method: POST
+        status_code: [201]
+        body_format: json
+        body:
+          name: "{{ kni_fqdn }}"
+          view: "{{ k8s_nios_view }}"
+          configure_for_dns: true
+          comment: "kiss-kubernetes {{ k8s_cluster_name }}"
+          ipv4addrs: [{ipv4addr: "{{ kna_ip }}"}]
+        user: "{{ k8s_nios_user }}"
+        password: "{{ k8s_nios_password }}"
+        force_basic_auth: true
+        validate_certs: "{{ k8s_nios_validate_certs | bool }}"
+      changed_when: true
+
+    - name: Remember it
+      ansible.builtin.set_fact:
+        kni_ips: "{{ kni_ips | default({}) | combine({kni_name: kna_ip}) }}"

@@ -1,0 +1,110 @@
+---
+# Tears the cluster down on its nodes (kubeadm reset). The VMs stay; vm_destroy.yml removes those.
+#
+#   ansible-playbook playbooks/destroy.yml -i inventory.yml -e @vars.yml -e confirm=<cluster name>
+#
+# k8s_destroy_purge=true also removes the runtime, binaries, bundle and their config, leaving the
+# node as it was before deploy.yml (firewalld rules and SELinux file contexts are left in place).
+- name: Cluster node list
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  roles:
+    - k8s
+  tasks:
+    - name: Node list from the VM counts
+      ansible.builtin.include_tasks: tasks/node_inventory.yml
+      when: k8s_vm_mode | bool
+
+- name: Reset KISS Kubernetes nodes
+  hosts: kiss_k8s
+  become: true
+  gather_facts: false
+  roles:
+    - k8s
+  vars:
+    confirm: ""
+    k8s_destroy_purge: false
+  tasks:
+    - name: Confirmed
+      ansible.builtin.assert:
+        that: confirm == k8s_cluster_name
+        fail_msg: "Set confirm={{ k8s_cluster_name }} (k8s_cluster_name) to reset {{ groups['kiss_k8s'] | join(', ') }}."
+      run_once: true
+
+    - name: Kubeadm present?
+      ansible.builtin.stat:
+        path: /usr/local/bin/kubeadm
+      register: kx_kubeadm
+
+    - name: Run kubeadm reset
+      ansible.builtin.command: kubeadm reset --force --cri-socket unix:///run/containerd/containerd.sock
+      when: kx_kubeadm.stat.exists
+      changed_when: true
+
+    - name: Keepalived stopped
+      ansible.builtin.systemd_service:
+        name: keepalived
+        state: stopped
+        enabled: false
+      failed_when: false
+
+    - name: Pod network interfaces
+      ansible.builtin.command: ip link delete {{ item }}
+      loop: [cni0, flannel.1]
+      register: kx_links
+      changed_when: kx_links.rc == 0
+      failed_when: false
+
+    - name: Cluster state left behind by reset
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: [/etc/cni/net.d, /var/lib/etcd, /root/.kube/config, /etc/kiss-k8s, /run/flannel]
+
+    - name: Purge
+      when: k8s_destroy_purge | bool
+      block:
+        - name: Services stopped
+          ansible.builtin.systemd_service:
+            name: "{{ item }}"
+            state: stopped
+            enabled: false
+          loop: [kubelet, containerd]
+          failed_when: false
+
+        - name: Runtime, binaries, bundle, config
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - /usr/local/bin/kubeadm
+            - /usr/local/bin/kubelet
+            - /usr/local/bin/kubectl
+            - /usr/local/bin/crictl
+            - /usr/local/bin/ctr
+            - /usr/local/bin/containerd
+            - /usr/local/bin/containerd-shim-runc-v2
+            - /usr/local/bin/containerd-stress
+            - /usr/local/sbin/runc
+            - /opt/cni
+            - /etc/containerd
+            - /etc/crictl.yaml
+            - /var/lib/containerd
+            - /var/lib/kubelet
+            - /etc/systemd/system/containerd.service
+            - /etc/systemd/system/kubelet.service
+            - /etc/systemd/system/kubelet.service.d
+            - /etc/sysconfig/kubelet
+            - /etc/keepalived/keepalived.conf
+            - /etc/yum.repos.d/kiss-k8s.repo
+            - /etc/tmpfiles.d/kiss-k8s.conf
+            - "{{ k8s_bundle_root }}"
+
+        - name: Reload systemd
+          ansible.builtin.systemd_service:
+            daemon_reload: true
+
+    - name: Note
+      ansible.builtin.debug:
+        msg: "Reset. kube-proxy's iptables rules are not persistent; reboot the node to clear them."

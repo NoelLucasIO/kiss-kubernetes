@@ -1,0 +1,22 @@
+---
+# Copy to inventory.yml (git-ignored).
+#
+# VM mode (provision.yml / site.yml): only the builder and the hypervisor go here; the nodes are
+# numbered from k8s_vm_ip_start at run time. Your own hosts: list them under kiss_k8s_control /
+# kiss_k8s_workers and leave k8s_vm_ip_start blank.
+all:
+  children:
+    kiss_k8s_builder:           # internet-connected Fedora 45 x86_64 (podman, createrepo_c)
+      hosts:
+        builder.example.lan:
+    kiss_k8s_hypervisor:        # KVM host for provision.yml (virt-install, a bridge)
+      hosts:
+        kvm.example.lan:
+    kiss_k8s:
+      children:
+        kiss_k8s_control:
+          hosts: {}
+          # hosts:
+          #   k8s-cp1.example.lan: {k8s_advertise_address: 192.0.2.51}
+        kiss_k8s_workers:
+          hosts: {}

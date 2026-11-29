@@ -1,0 +1,210 @@
+---
+# Builds the offline bundle on an internet-connected Fedora 45 x86_64 host (group kiss_k8s_builder).
+#
+#   ansible-playbook playbooks/bundle.yml -i inventory.yml
+#
+# Builder needs podman, createrepo_c and tar (sudo dnf install podman createrepo_c tar). Nothing
+# here runs as root, so deploy.yml can fetch the archive from the builder without become.
+#
+# What it collects, every download checked against the publisher's SHA-256:
+#   bin/       kubeadm kubelet kubectl                       (dl.k8s.io)
+#   archives/  containerd, runc, CNI plugins, crictl         (GitHub releases)
+#   manifests/ kube-flannel.yml for the pinned Flannel tag
+#   images/    exactly what `kubeadm config images list` says this kubeadm wants, the images named
+#              in that Flannel manifest, the DNS test image and k8s_extra_images
+#   rpms/      k8s_rpms + all dependencies for Fedora k8s_fedora_release, as a dnf repo
+# then writes bundle-manifest.json and SHA256SUMS and tars it all.
+- name: KISS Kubernetes offline bundle
+  hosts: kiss_k8s_builder
+  become: false
+  roles:
+    - k8s
+  vars:
+    kb_dir: "{{ k8s_bundle_build_dir }}/{{ k8s_bundle_name }}"
+    kb_archive: "{{ k8s_bundle_build_dir }}/{{ k8s_bundle_name }}.tar"
+    kb_gh: https://github.com
+    kb_k8s_dl: "https://dl.k8s.io/release/v{{ k8s_version }}/bin/linux/{{ k8s_arch }}"
+    kb_ctd: containerd-{{ k8s_containerd_version }}-linux-{{ k8s_arch }}.tar.gz
+    kb_cni: cni-plugins-linux-{{ k8s_arch }}-v{{ k8s_cni_plugins_version }}.tgz
+    kb_archives:
+      - key: containerd
+        url: "{{ kb_gh }}/containerd/containerd/releases/download/v{{ k8s_containerd_version }}/{{ kb_ctd }}"
+        sums: .sha256sum
+      - key: runc
+        url: "{{ kb_gh }}/opencontainers/runc/releases/download/v{{ k8s_runc_version }}/runc.{{ k8s_arch }}"
+        sums: "{{ kb_gh }}/opencontainers/runc/releases/download/v{{ k8s_runc_version }}/runc.sha256sum"
+      - key: cni_plugins
+        url: "{{ kb_gh }}/containernetworking/plugins/releases/download/v{{ k8s_cni_plugins_version }}/{{ kb_cni }}"
+        sums: .sha256
+      - key: crictl
+        url: "{{ kb_gh }}/kubernetes-sigs/cri-tools/releases/download/v{{ k8s_crictl_version }}/crictl-v{{ k8s_crictl_version }}-linux-{{ k8s_arch }}.tar.gz"
+        sums: .sha256
+  tasks:
+    - name: Builder is Fedora on x86_64
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['distribution'] == 'Fedora'
+          - ansible_facts['architecture'] == 'x86_64'
+        fail_msg: "The builder must be Fedora x86_64 (it resolves Fedora {{ k8s_fedora_release }} RPMs with dnf)."
+
+    - name: Builder tools present
+      ansible.builtin.shell: command -v podman createrepo_c tar sha256sum dnf  # noqa: command-instead-of-shell (command -v is a shell builtin)
+      changed_when: false
+      register: kb_tools
+      failed_when: kb_tools.stdout_lines | length < 5
+
+    - name: Bundle archive already built?
+      ansible.builtin.stat:
+        path: "{{ kb_archive }}"
+      register: kb_archive_stat
+
+    - name: Bundle directories
+      ansible.builtin.file:
+        path: "{{ kb_dir }}/{{ item }}"
+        state: directory
+        mode: "0755"
+      loop: [bin, archives, images, manifests, rpms]
+
+    # --- binaries and archives ----------------------------------------------------------------------
+    - name: Kubernetes binaries (SHA-256 checked)
+      ansible.builtin.get_url:
+        url: "{{ kb_k8s_dl }}/{{ item }}"
+        checksum: "sha256:{{ kb_k8s_dl }}/{{ item }}.sha256"
+        dest: "{{ kb_dir }}/bin/{{ item }}"
+        mode: "0755"
+      loop: [kubeadm, kubelet, kubectl]
+
+    - name: Runtime and tool archives (SHA-256 checked)
+      ansible.builtin.get_url:
+        url: "{{ item.url }}"
+        checksum: "sha256:{{ item.sums if item.sums.startswith('http') else item.url ~ item.sums }}"
+        dest: "{{ kb_dir }}/archives/{{ item.url | basename }}"
+        mode: "0644"
+      loop: "{{ kb_archives }}"
+      loop_control:
+        label: "{{ item.url | basename }}"
+
+    # Flannel publishes no checksum for the manifest; it's pinned to a tag and hashed into SHA256SUMS.
+    - name: Flannel manifest for v{{ k8s_flannel_version }}
+      ansible.builtin.get_url:
+        url: "{{ kb_gh }}/flannel-io/flannel/releases/download/v{{ k8s_flannel_version }}/kube-flannel.yml"
+        dest: "{{ kb_dir }}/manifests/kube-flannel.yml"
+        mode: "0644"
+
+    # --- images: ask the tools, don't hardcode -------------------------------------------------------
+    - name: Images kubeadm expects for v{{ k8s_version }}
+      ansible.builtin.command:
+        argv: ["{{ kb_dir }}/bin/kubeadm", config, images, list, --kubernetes-version, "v{{ k8s_version }}"]
+      register: kb_kubeadm_images
+      changed_when: false
+
+    - name: Read the Flannel manifest
+      ansible.builtin.slurp:
+        src: "{{ kb_dir }}/manifests/kube-flannel.yml"
+      register: kb_flannel
+
+    - name: Image list
+      ansible.builtin.set_fact:
+        kb_images: >-
+          {{ (kb_kubeadm_images.stdout_lines
+              + (kb_flannel_docs | selectattr('kind', 'defined') | selectattr('kind', 'equalto', 'DaemonSet')
+                 | map(attribute='spec.template.spec') | map('dict2items') | flatten
+                 | selectattr('key', 'in', ['containers', 'initContainers'])
+                 | map(attribute='value') | flatten | map(attribute='image') | list)
+              + [k8s_test_image] + k8s_extra_images) | unique }}
+      vars:
+        kb_flannel_docs: "{{ kb_flannel.content | b64decode | ansible.builtin.from_yaml_all | select | list }}"
+
+    - name: Image file names
+      ansible.builtin.set_fact:
+        kb_image_entries: "{{ kb_image_entries | default([]) + [{'name': item, 'file': 'images/' ~ (item | regex_replace('[/:@]', '_')) ~ '.tar'}] }}"
+      loop: "{{ kb_images }}"
+
+    - name: Pull images
+      ansible.builtin.command:
+        argv: [podman, pull, --platform, "linux/{{ k8s_arch }}", "{{ item }}"]
+        creates: "{{ kb_dir }}/images/{{ item | regex_replace('[/:@]', '_') }}.tar"
+      loop: "{{ kb_images }}"
+
+    - name: Save images (docker-archive keeps the full name for ctr import)
+      ansible.builtin.command:
+        argv: [podman, save, --format, docker-archive, -o, "{{ kb_dir }}/images/{{ item | regex_replace('[/:@]', '_') }}.tar", "{{ item }}"]
+        creates: "{{ kb_dir }}/images/{{ item | regex_replace('[/:@]', '_') }}.tar"
+      loop: "{{ kb_images }}"
+
+    # --- RPMs ----------------------------------------------------------------------------------------
+    - name: RPMs with every dependency for Fedora {{ k8s_fedora_release }}
+      ansible.builtin.command:
+        argv: "{{ ['dnf', 'download', '--resolve', '--alldeps', '--releasever=' ~ k8s_fedora_release,
+                   '--destdir=' ~ kb_dir ~ '/rpms'] + k8s_rpms }}"
+        creates: "{{ kb_dir }}/rpms/repodata/repomd.xml"
+
+    - name: Make the RPMs a dnf repo
+      ansible.builtin.command:
+        argv: [createrepo_c, "{{ kb_dir }}/rpms"]
+        creates: "{{ kb_dir }}/rpms/repodata/repomd.xml"
+
+    # --- manifest, checksums, archive ---------------------------------------------------------------
+    - name: Manifest, checksums and archive
+      when: not kb_archive_stat.stat.exists or k8s_bundle_force | bool
+      block:
+        - name: Write bundle-manifest.json
+          ansible.builtin.copy:
+            dest: "{{ kb_dir }}/bundle-manifest.json"
+            mode: "0644"
+            content: "{{ kb_manifest | to_nice_json }}\n"
+          vars:
+            kb_manifest:
+              bundle: "{{ k8s_bundle_name }}"
+              built: "{{ ansible_facts['date_time']['iso8601'] }}"
+              builder: "{{ inventory_hostname }}"
+              fedora_release: "{{ k8s_fedora_release }}"
+              arch: "{{ k8s_arch }}"
+              versions:
+                kubernetes: "{{ k8s_version }}"
+                containerd: "{{ k8s_containerd_version }}"
+                runc: "{{ k8s_runc_version }}"
+                cni_plugins: "{{ k8s_cni_plugins_version }}"
+                crictl: "{{ k8s_crictl_version }}"
+                flannel: "{{ k8s_flannel_version }}"
+              files: "{{ dict(kb_archives | map(attribute='key')
+                              | zip(kb_archives | map(attribute='url') | map('basename') | map('regex_replace', '^', 'archives/'))) }}"
+              images: "{{ kb_image_entries }}"
+              pause_image: "{{ kb_kubeadm_images.stdout_lines | select('search', '/pause:') | first }}"
+              test_image: "{{ k8s_test_image }}"
+              rpms: "{{ k8s_rpms }}"
+
+        - name: SHA256SUMS over every file in the bundle
+          ansible.builtin.shell: >-
+            set -o pipefail &&
+            find . -type f ! -name SHA256SUMS -printf '%P\0' | sort -z | xargs -0 sha256sum > SHA256SUMS
+          args:
+            chdir: "{{ kb_dir }}"
+            executable: /bin/bash
+          changed_when: true
+
+        # Plain tar: images and RPMs are already compressed, gzip only costs time on both ends.
+        - name: Archive the bundle
+          ansible.builtin.command:
+            argv: [tar, -C, "{{ k8s_bundle_build_dir }}", -cf, "{{ kb_archive }}", "{{ k8s_bundle_name }}"]
+          changed_when: true
+
+        - name: Archive checksum
+          ansible.builtin.shell: "set -o pipefail && sha256sum {{ k8s_bundle_name }}.tar | tee {{ k8s_bundle_name }}.tar.sha256"
+          args:
+            chdir: "{{ k8s_bundle_build_dir }}"
+            executable: /bin/bash
+          changed_when: true
+
+    - name: Archive size
+      ansible.builtin.stat:
+        path: "{{ kb_archive }}"
+        get_checksum: false
+      register: kb_done
+
+    - name: Bundle ready
+      ansible.builtin.debug:
+        msg:
+          - "Archive: {{ inventory_hostname }}:{{ kb_archive }} ({{ (kb_done.stat.size / 1024 / 1024) | round | int }} MiB)"
+          - "Images: {{ kb_images | join(', ') }}"
+          - "Next: deploy.yml with k8s_bundle_fetch_from={{ inventory_hostname }}, or carry the .tar across the gap."

@@ -1,0 +1,44 @@
+---
+# firewalld on, only what Kubernetes needs open. Pod and Service traffic (cni0, flannel.1 and the
+# two CIDRs) goes to the trusted zone so firewalld doesn't drop forwarded pod traffic.
+- name: Firewalld running
+  ansible.builtin.systemd_service:
+    name: firewalld
+    state: started
+    enabled: true
+
+- name: Kubernetes ports
+  ansible.posix.firewalld:
+    port: "{{ item }}"
+    zone: "{{ k8s_firewalld_zone | default('', true) or omit }}"
+    permanent: true
+    immediate: true
+    state: enabled
+  loop: "{{ k8s_firewalld_ports_all + (k8s_firewalld_ports_control if kd_is_control else []) }}"
+
+- name: VRRP between control planes (API VIP)
+  ansible.posix.firewalld:
+    rich_rule: rule protocol value="vrrp" accept
+    zone: "{{ k8s_firewalld_zone | default('', true) or omit }}"
+    permanent: true
+    immediate: true
+    state: enabled
+  when: kd_ha and kd_is_control
+
+- name: Pod and Service CIDRs trusted
+  ansible.posix.firewalld:
+    source: "{{ item }}"
+    zone: trusted
+    permanent: true
+    immediate: true
+    state: enabled
+  loop: ["{{ k8s_pod_cidr }}", "{{ k8s_service_cidr }}"]
+
+- name: Pod interfaces trusted
+  ansible.posix.firewalld:
+    interface: "{{ item }}"
+    zone: trusted
+    permanent: true
+    immediate: true
+    state: enabled
+  loop: [cni0, flannel.1]

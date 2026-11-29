@@ -1,0 +1,93 @@
+---
+# Removes the cluster VMs and their disks from the hypervisor. Only domains named like this
+# cluster's nodes AND carrying provision.yml's "kiss-kubernetes" description are touched.
+#
+#   ansible-playbook playbooks/vm_destroy.yml -i inventory.yml -e @vars.yml -e confirm=<k8s_vm_name_prefix>
+- name: Cluster node list
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  roles:
+    - k8s
+  tasks:
+    - name: Node list from the VM counts (missing NIOS records are fine here)
+      ansible.builtin.include_tasks: tasks/node_inventory.yml
+      vars:
+        kni_require: false
+
+- name: Remove KISS Kubernetes VMs
+  hosts: kiss_k8s_hypervisor
+  become: "{{ k8s_vm_become | default(true) | bool }}"
+  gather_facts: false
+  roles:
+    - k8s
+  vars:
+    confirm: ""
+  tasks:
+    - name: Confirmed
+      ansible.builtin.assert:
+        that: confirm == k8s_vm_name_prefix
+        fail_msg: "Set confirm={{ k8s_vm_name_prefix }} to delete {{ groups['kiss_k8s'] | join(', ') }} and their disks."
+
+    - name: Domain descriptions
+      ansible.builtin.command: virsh --connect {{ k8s_vm_libvirt_uri }} desc {{ item }}
+      loop: "{{ groups['kiss_k8s'] }}"
+      register: kx_desc
+      changed_when: false
+      failed_when: false
+
+    - name: Power off
+      ansible.builtin.command: virsh --connect {{ k8s_vm_libvirt_uri }} destroy {{ item.item }}
+      loop: "{{ kx_desc.results | selectattr('stdout', 'search', 'kiss-kubernetes') | list }}"
+      loop_control:
+        label: "{{ item.item }}"
+      register: kx_off
+      changed_when: kx_off.rc == 0
+      failed_when: false
+
+    - name: Undefine with storage
+      ansible.builtin.command: virsh --connect {{ k8s_vm_libvirt_uri }} undefine {{ item.item }} --remove-all-storage
+      loop: "{{ kx_desc.results | selectattr('stdout', 'search', 'kiss-kubernetes') | list }}"
+      loop_control:
+        label: "{{ item.item }}"
+      changed_when: true
+
+    - name: Kickstart files
+      ansible.builtin.file:
+        path: "{{ k8s_vm_work_dir }}/{{ item }}"
+        state: absent
+      loop: "{{ groups['kiss_k8s'] }}"
+
+- name: Remove the NIOS host records
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  roles:
+    - k8s
+  vars:
+    confirm: ""
+  tasks:
+    - name: Records this cluster made
+      ansible.builtin.uri:
+        url: "{{ k8s_nios_wapi }}/record:host?name={{ item }}.{{ k8s_vm_domain }}&view={{ k8s_nios_view }}&_return_fields=name,comment"
+        user: "{{ k8s_nios_user }}"
+        password: "{{ k8s_nios_password }}"
+        force_basic_auth: true
+        validate_certs: "{{ k8s_nios_validate_certs | bool }}"
+      loop: "{{ kni_nodes + [k8s_vm_name_prefix ~ '-api'] }}"
+      register: kx_records
+      when: k8s_vm_ipam == 'nios' and confirm == k8s_vm_name_prefix
+
+    - name: Delete them (only ones tagged kiss-kubernetes)
+      ansible.builtin.uri:
+        url: "{{ k8s_nios_wapi }}/{{ item.json[0]._ref }}"
+        method: DELETE
+        user: "{{ k8s_nios_user }}"
+        password: "{{ k8s_nios_password }}"
+        force_basic_auth: true
+        validate_certs: "{{ k8s_nios_validate_certs | bool }}"
+      loop: "{{ kx_records.results | default([]) | selectattr('json', 'defined') | selectattr('json') | list }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: (item.json[0].comment | default('')).startswith('kiss-kubernetes')
+      changed_when: true

@@ -1,0 +1,88 @@
+---
+# SELinux stays enforcing. container-selinux supplies the policy; these local file contexts cover
+# the paths it doesn't know about because the runtime is installed from upstream tarballs, plus the
+# host paths that containers (etcd, flannel's installers) have to write.
+- name: SELinux mode is {{ k8s_selinux_mode }}
+  ansible.posix.selinux:
+    policy: targeted
+    state: "{{ k8s_selinux_mode }}"
+  register: kd_selinux
+
+- name: No reboot pending for SELinux
+  ansible.builtin.assert:
+    that: not kd_selinux.reboot_required | default(false)
+    fail_msg: "SELinux was disabled on {{ inventory_hostname }}; reboot it once, then rerun deploy.yml."
+
+- name: File contexts for upstream binaries and container-written host paths
+  community.general.sefcontext:
+    target: "{{ item.target }}"
+    setype: "{{ item.setype }}"
+    state: present
+  loop:
+    - {target: '/usr/local/bin/containerd(-shim.*|-stress)?', setype: container_runtime_exec_t}
+    - {target: '/usr/local/sbin/runc', setype: container_runtime_exec_t}
+    - {target: '/var/lib/etcd(/.*)?', setype: container_file_t}
+    - {target: '/opt/cni(/.*)?', setype: container_file_t}
+    - {target: '/etc/cni(/.*)?', setype: container_file_t}
+    - {target: '/run/flannel(/.*)?', setype: container_file_t}
+    - {target: '/run/xtables\.lock', setype: container_file_t}
+  loop_control:
+    label: "{{ item.target }} -> {{ item.setype }}"
+
+# Paths a container would otherwise create with the wrong label: pre-create them (tmpfiles for /run,
+# which is empty at every boot) so restorecon / systemd-tmpfiles give them the context above.
+- name: /var/lib/etcd
+  ansible.builtin.file:
+    path: /var/lib/etcd
+    state: directory
+    mode: "0700"
+
+- name: Tmpfiles entries for /run paths
+  ansible.builtin.copy:
+    dest: /etc/tmpfiles.d/kiss-k8s.conf
+    mode: "0644"
+    content: |
+      # KISS Kubernetes: created at boot with their SELinux context (tasks/selinux.yml)
+      d /run/flannel 0755 root root -
+      f /run/xtables.lock 0600 root root -
+
+# Every run: destroy.yml removes /run/flannel, and /run is empty after a reboot anyway.
+- name: Create the /run paths now
+  ansible.builtin.command: systemd-tmpfiles --create /etc/tmpfiles.d/kiss-k8s.conf
+  changed_when: false
+
+- name: Apply the contexts
+  ansible.builtin.command:
+    argv: [restorecon, -RFv, /usr/local/bin, /usr/local/sbin/runc, /var/lib/etcd, /opt/cni, /etc/cni, /run/flannel, /run/xtables.lock]
+  register: kd_restorecon
+  changed_when: kd_restorecon.stdout | length > 0
+
+- name: Let keepalived run its API health check (curl to 6443)
+  ansible.posix.seboolean:
+    name: keepalived_connect_any
+    state: true
+    persistent: true
+  when: kd_ha and kd_is_control
+
+# kubeadm's static pods (etcd, API server, controller-manager, scheduler) read /etc/kubernetes
+# (kubernetes_file_t), which container_t may not. They run as spc_t through kubeadm's own patches
+# mechanism; every other pod stays confined in container_t.
+- name: Kubeadm patches directory
+  ansible.builtin.file:
+    path: /etc/kiss-k8s/patches
+    state: directory
+    mode: "0700"
+  when: kd_is_control
+
+- name: Control-plane static pods run as spc_t
+  ansible.builtin.copy:
+    dest: /etc/kiss-k8s/patches/{{ item }}.yaml
+    mode: "0600"
+    content: |
+      # KISS Kubernetes: kubeadm strategic-merge patch (tasks/selinux.yml)
+      spec:
+        securityContext:
+          seLinuxOptions:
+            type: spc_t
+  loop: [etcd, kube-apiserver, kube-controller-manager, kube-scheduler]
+  when: kd_is_control and k8s_selinux_mode != 'disabled'
