@@ -1,15 +1,48 @@
 # KISS Kubernetes
 
-Author: Noel Lucas v2.0.0 · 2026-11-29
+**Keep It Stupid Simple.** Air-gapped Kubernetes on **Fedora Server 45** with Ansible, from one node
+to an HA control plane plus workers, as plain playbooks or AAP job templates. No extra layers, no
+operators to babysit: one bundle crosses the gap and everything installs from it.
 
-Air-gapped Kubernetes on **Fedora Server 45** with Ansible, from one node to an HA control plane
-plus workers, as plain playbooks or AAP job templates. Supersedes the v1 bash scripts
+[![ci](https://github.com/NoelLucasIO/kiss-kubernetes/actions/workflows/ci.yml/badge.svg)](https://github.com/NoelLucasIO/kiss-kubernetes/actions/workflows/ci.yml)
+![Kubernetes 1.37](https://img.shields.io/badge/Kubernetes-1.37.2-326CE5?logo=kubernetes&logoColor=white)
+![Fedora Server 45](https://img.shields.io/badge/Fedora_Server-45-51A2DA?logo=fedora&logoColor=white)
+![containerd 2.3](https://img.shields.io/badge/containerd-2.3_LTS-575757?logo=containerd&logoColor=white)
+![Ansible / AAP](https://img.shields.io/badge/Ansible-AAP-EE0000?logo=ansible&logoColor=white)
+![SELinux enforcing](https://img.shields.io/badge/SELinux-enforcing-brightgreen?logo=redhat&logoColor=white)
+![ansible-lint production](https://img.shields.io/badge/ansible--lint-production-brightgreen?logo=ansible)
+![gitleaks](https://img.shields.io/badge/secrets-gitleaks-blue)
+![License: MIT](https://img.shields.io/github/license/NoelLucasIO/kiss-kubernetes)
+![Last commit](https://img.shields.io/github/last-commit/NoelLucasIO/kiss-kubernetes)
+
+Author: Noel Lucas · v2.0.0 · 2026-11-29. Supersedes the v1 bash scripts
 (`prepare-offline-bundle.sh` / `install-k8s-airgap.sh`, Fedora 43, Kubernetes 1.35).
 
-Nothing on the nodes touches the internet: one internet-connected builder makes a bundle,
-the bundle crosses the gap, everything else installs from it.
+---
 
-## What you get
+## 🗺️ How it fits together
+
+```mermaid
+flowchart LR
+  B["🌐 Builder<br/>internet side"] -->|bundle.yml| BUN[("📦 bundle.tar<br/>binaries · images · RPMs")]
+  BUN ==>|"🔒 air gap<br/>push or USB"| DEP["⚙️ deploy.yml"]
+  HV["🖥️ KVM host"] -->|"provision.yml<br/>kickstart"| NODES
+  DEP --> NODES
+  subgraph NODES["Fedora Server 45 · SELinux enforcing · firewalld"]
+    direction TB
+    CP["control planes<br/>1 · 3 · 5"]
+    W["workers<br/>0 … N"]
+  end
+  NODES --- VIP(("API VIP<br/>keepalived"))
+  NODES --> V["✅ verify.yml"]
+```
+
+**Nothing on the nodes touches the internet.** One internet-connected builder makes a bundle, the
+bundle crosses the gap, and every node installs from it.
+
+---
+
+## 📦 What you get
 
 | Component | Version | From |
 |---|---|---|
@@ -23,14 +56,18 @@ the bundle crosses the gap, everything else installs from it.
 | etcd, CoreDNS, pause, kube-* images | whatever kubeadm 1.37.2 asks for | `kubeadm config images list` at bundle time |
 | keepalived (API VIP, HA only) | Fedora 45 RPM | bundle repo |
 
-Versions live in `playbooks/roles/k8s/defaults/main.yml`. Change one, rebuild the bundle.
-Image tags are never hardcoded: the bundle carries exactly what that kubeadm and that Flannel
-manifest reference, so they cannot drift apart.
+> [!TIP]
+> Versions live in `playbooks/roles/k8s/defaults/main.yml`. Change one, rebuild the bundle.
+> Image tags are never hardcoded: the bundle carries exactly what that kubeadm and that Flannel
+> manifest reference, so they cannot drift apart.
 
-**Security posture:** SELinux **enforcing**, firewalld **on** with only Kubernetes ports open,
-key-only SSH on the VMs. Set `k8s_selinux_mode: permissive` if you must.
+> [!NOTE]
+> **Security posture:** SELinux **enforcing**, firewalld **on** with only Kubernetes ports open,
+> key-only SSH on the VMs. Set `k8s_selinux_mode: permissive` if you must.
 
-## Shape: you pick the node count
+---
+
+## 🧭 Shape: you pick the node count
 
 | `k8s_control_plane_count` | `k8s_worker_count` | Result |
 |---|---|---|
@@ -43,7 +80,7 @@ With more than one control plane, `k8s_api_vip` is required. keepalived (unicast
 VIP on a control plane whose API server answers `/healthz`; kubeadm's `controlPlaneEndpoint` is the
 VIP. Failover, not load balancing.
 
-## Node addresses (VM mode)
+### 📍 Node addresses (VM mode)
 
 | `k8s_vm_ipam` | Addresses | VIP |
 |---|---|---|
@@ -55,7 +92,9 @@ also doesn't answer ping). Every other playbook looks the same names up, so reru
 jobs get the same addresses. vm_destroy.yml deletes the records it made (comment `kiss-kubernetes <cluster>`).
 The NIOS password comes from your vault or the AAP credential type **KISS K8s NIOS** that aap-setup.yml creates.
 
-## Playbooks
+---
+
+## 📜 Playbooks
 
 | Playbook | Runs on | Does |
 |---|---|---|
@@ -68,7 +107,12 @@ The NIOS password comes from your vault or the AAP credential type **KISS K8s NI
 | `vm_destroy.yml` | hypervisor | deletes the VMs and disks (only ones provision.yml tagged) |
 | `aap-setup.yml` | localhost | creates the AAP job templates and surveys |
 
-## Quick start (CLI)
+---
+
+## 🚀 Quick start
+
+<details open>
+<summary><b>💻 CLI</b></summary>
 
 ```bash
 cp inventory.example.yml inventory.yml   # builder + hypervisor
@@ -84,8 +128,10 @@ Your own hosts instead of VMs: list them under `kiss_k8s_control` / `kiss_k8s_wo
 
 Growing the cluster: raise `k8s_worker_count`, rerun `site.yml`. Existing VMs and members are left
 alone; new ones are created and joined.
+</details>
 
-## Quick start (AAP)
+<details>
+<summary><b>⚙️ AAP</b></summary>
 
 1. Create a project from this repo (AAP installs `collections/requirements.yml` on sync).
 2. Inventory groups `kiss_k8s_builder` and `kiss_k8s_hypervisor`; a machine credential whose
@@ -96,8 +142,14 @@ alone; new ones are created and joined.
 
 The node list is computed from the counts and the first IP every run, so verify, reset and
 VM destroy work as separate jobs without a saved inventory.
+</details>
 
-## The bundle
+---
+
+## 🔧 Under the hood
+
+<details>
+<summary><b>📦 The bundle</b></summary>
 
 ```
 kiss-k8s-bundle-v1.37.2/
@@ -119,8 +171,10 @@ Delivery (`k8s_bundle_mode`):
 
 RPMs install from the bundle's repo only (`dnf --repo=kiss-k8s`), still GPG-checked against the
 Fedora keys already on the node.
+</details>
 
-## What deploy.yml does on a node
+<details>
+<summary><b>🛠️ What deploy.yml does on a node</b></summary>
 
 1. Preflight: Fedora 45 x86_64, cgroup v2, CPU/RAM, node name, advertise address on the host.
 2. Bundle: stage, extract, `sha256sum --check`, read the manifest.
@@ -141,40 +195,78 @@ Fedora keys already on the node.
 9. First control plane: `kubeadm init` (v1beta4 config), Flannel with `k8s_pod_cidr`. The others
    join one at a time (etcd), workers in parallel. Join tokens are short-lived, never logged and
    deleted from disk after use.
+</details>
 
-## verify.yml checks
+<details>
+<summary><b>✅ What verify.yml checks</b></summary>
 
 Per node: swap off, SELinux mode, firewalld, containerd and kubelet active, forwarding sysctls,
 **no AVC denials since boot**. Cluster: every node Ready, control-plane/kube-proxy/CoreDNS/Flannel pods
 Ready, `/readyz` on the API endpoint (the VIP in HA), and an `nslookup` from a pod through the
 Service IP to CoreDNS.
+</details>
 
-## Tested
+---
+
+## 🧪 Tested
 
 2026-11-29, end to end on a KVM host (Fedora 44 as builder, hypervisor and controller, libvirt as a
 non-root user): bundle → provision → deploy → verify, 3 VMs each control plane + worker, NIOS addresses,
 **no default route** (true airgap), SELinux enforcing, firewalld on.
 
-* verify.yml: 31/31 checks pass, **0 AVC denials** on every node.
-* A second deploy.yml run reports `changed=0` on every node.
-* HA: with cp1's API server stopped, the VIP moved to cp2 within ~25 s and `/readyz` on the VIP kept
-  answering; it moved back when cp1 recovered.
+| Check | Result |
+|---|---|
+| verify.yml | ✅ 31/31 checks pass, **0 AVC denials** on every node |
+| Idempotency | ✅ a second deploy.yml run reports `changed=0` on every node |
+| HA failover | ✅ with cp1's API server stopped, the VIP moved to cp2 within ~25 s and `/readyz` on the VIP kept answering; it moved back when cp1 recovered |
 
-Airgap notes learned the hard way (all handled by the playbooks): Fedora 45 keeps its RPM keys in
-`/usr/share/pki/rpm-gpg`; Flannel and `kubeadm init phase upload-certs` both need help without a
-default route; kubeadm's control-plane pods need `spc_t` under SELinux. **Give the nodes a DNS server**
-(`k8s_vm_dns`) even when airgapped: CoreDNS forwards to the node's resolvers and fails without one.
+> [!IMPORTANT]
+> **Give the nodes a DNS server** (`k8s_vm_dns`) even when airgapped: CoreDNS forwards to the
+> node's resolvers and fails without one.
 
-## Changes from v1 (Feb 2026 scripts)
+<details>
+<summary><b>Airgap notes learned the hard way</b> (all handled by the playbooks)</summary>
+
+* Fedora 45 keeps its RPM keys in `/usr/share/pki/rpm-gpg`.
+* Flannel and `kubeadm init phase upload-certs` both need help without a default route.
+* kubeadm's control-plane pods need `spc_t` under SELinux.
+</details>
+
+---
+
+## 🔁 Changes from v1 (Feb 2026 scripts)
 
 * Fedora 43 → 45, Kubernetes 1.35.0 → 1.37.2, containerd 2.2.1 → 2.3.7, CNI 1.6.2 → 1.9.1, Flannel 0.27.4 → 0.28.9.
-* Fixed: CNI plugins were downloaded but never installed to `/opt/cni/bin`; `crictl` (needed by
-  kubeadm preflight) was missing; etcd/pause tags didn't match kubeadm's; the Flannel manifest came from
-  `latest` (and Flannel images have since moved to ghcr.io); swap returned on reboot (zram);
-  `dnf download --resolve` skipped dependencies installed on the builder; kubeadm config was `v1beta3`;
-  the DNS test ran `nslookup` in the pause image (no shell); downloads were never checksum-verified.
 * New: multi-node and HA, VM provisioning, SELinux enforcing + firewalld, AAP job templates.
 
-## License
+<details>
+<summary><b>Fixed from v1</b></summary>
 
-MIT
+* CNI plugins were downloaded but never installed to `/opt/cni/bin`.
+* `crictl` (needed by kubeadm preflight) was missing.
+* etcd/pause tags didn't match kubeadm's.
+* The Flannel manifest came from `latest` (and Flannel images have since moved to ghcr.io).
+* Swap returned on reboot (zram).
+* `dnf download --resolve` skipped dependencies installed on the builder.
+* kubeadm config was `v1beta3`.
+* The DNS test ran `nslookup` in the pause image (no shell).
+* Downloads were never checksum-verified.
+</details>
+
+---
+
+## 🛡️ Guard rails
+
+> [!IMPORTANT]
+> - **gitleaks** scans the full git history in CI and runs as a pre-commit hook.
+> - **ansible-lint** (production profile) and a syntax check of every playbook run on every push.
+
+```bash
+pipx install pre-commit && pre-commit install
+```
+
+---
+
+## 📄 License
+
+[MIT](LICENSE)
