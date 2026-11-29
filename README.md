@@ -1,6 +1,6 @@
 # KISS Kubernetes
 
-Author: Noel Lucas <noel@noellucas.io> · v2.0.0 · 2026-11-29
+Author: Noel Lucas v2.0.0 · 2026-11-29
 
 Air-gapped Kubernetes on **Fedora Server 45** with Ansible, from one node to an HA control plane
 plus workers, as plain playbooks or AAP job templates. Supersedes the v1 bash scripts
