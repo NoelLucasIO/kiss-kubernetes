@@ -105,6 +105,7 @@
           - --os-variant={{ k8s_vm_os_variant }}
           - --disk=path={{ k8s_vm_disk_dir }}/{{ item }}.qcow2,size={{ kp_size.disk_gb }},format=qcow2,bus=virtio
           - --network=bridge={{ k8s_vm_bridge }},model=virtio
+          - --memballoon=model=virtio,freePageReporting=on
           - --graphics=none
           - --location={{ k8s_vm_iso }}
           - --initrd-inject={{ kp_work }}/{{ item }}/ks.cfg
