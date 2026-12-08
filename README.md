@@ -5,6 +5,7 @@ to an HA control plane plus workers, as plain playbooks or AAP job templates. No
 operators to babysit: one bundle crosses the gap and everything installs from it.
 
 [![ci](https://github.com/NoelLucasIO/kiss-kubernetes/actions/workflows/ci.yml/badge.svg)](https://github.com/NoelLucasIO/kiss-kubernetes/actions/workflows/ci.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/NoelLucasIO/kiss-kubernetes/badge)](https://scorecard.dev/viewer/?uri=github.com/NoelLucasIO/kiss-kubernetes)
 ![Kubernetes 1.37](https://img.shields.io/badge/Kubernetes-1.37.2-326CE5?logo=kubernetes&logoColor=white)
 ![Fedora Server 45](https://img.shields.io/badge/Fedora_Server-45-51A2DA?logo=fedora&logoColor=white)
 ![containerd 2.3](https://img.shields.io/badge/containerd-2.3_LTS-575757?logo=containerd&logoColor=white)
